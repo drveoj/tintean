@@ -1,5 +1,5 @@
 -- The export for the desktop app (formats/game.md section 13): Tintean.out.
--- One TN1: string per guild holding every pending edit, mine and relayed. Pure: callers pass `now`.
+-- One TN1: string per guild, and per active group, holding every pending edit, mine and relayed. Pure: callers pass `now`.
 local _, ns = ...
 ns = ns or {}
 
@@ -14,7 +14,7 @@ Export.LIMITS = { chars = 262144, bytes = 4194304 }
 
 local KIND_ORDER = { event = 1, bulletin = 2, signup = 3, seen = 4, ranks = 5 }
 -- What the server fills in, left out of the body.
-local FILLED = { event = { counts = true }, signup = { name = true }, bulletin = { created = true, by = true }, seen = { person = true } }
+local FILLED = { event = { counts = true, asks = true }, signup = { name = true }, bulletin = { created = true, by = true }, seen = { person = true } }
 
 -- README's change shape from a stored pending edit: internal fields (own, via, got, rebase, pending) are not copied.
 local function shape(p)
@@ -35,10 +35,13 @@ local function shape(p)
   return c
 end
 
--- Every pending edit of a guild, in kind order, then by `at`, then cid as bytes.
-function Export.changes(guild)
+-- Every pending edit of a guild, in kind order, then by `at`, then cid as bytes. With `group`, a group's: a sign-up or
+-- seen mark that a peer passed on is left out.
+function Export.changes(guild, group)
   local list = {}
-  for _, p in pairs(guild.pending) do list[#list + 1] = p end
+  for _, p in pairs(guild.pending) do
+    if not (group and ns.Store.HERE_ONLY[p.kind] and not p.own) then list[#list + 1] = p end
+  end
   -- The person's own group sign-ups wait in `mine.pending` and go up the same way (decisions.md M33.12, 11.3).
   for _, p in pairs(guild.mine and guild.mine.pending or {}) do list[#list + 1] = p end
   table.sort(list, function(a, b)
@@ -52,30 +55,119 @@ function Export.changes(guild)
   return out
 end
 
--- The moments held for a guild by this account: { { ckey, e }, ... } by character, only those holding something, and none
--- when the switch is off (formats/moments/README.md section 6).
-function Export.heldMoments(db, guild)
+-- The key a guild's moments and chat are held under: the game guild's (formats/game.md section 12), or nil.
+function Export.circleKey(guild)
+  local key = guild.key or (guild.name and ns.Inbox.key(guild.name))
+  return key and tostring(key) or nil
+end
+
+local function soundMoment(m) return type(m.kind) == "string" end
+
+-- The moments held for a guild by this account, or for a group when `group` is its slug: { { ckey, e }, ... } by
+-- character, only those holding something, and none when the switch is off (formats/moments/README.md section 6).
+function Export.heldMoments(db, guild, group)
   local M = ns.Moments and ns.Moments.Store
   if not (M and type(db) == "table" and type(db.moments) == "table" and type(guild) == "table") then return {} end
   if type(db.settings) == "table" and db.settings.moments == false then return {} end
-  local gkey = guild.key or (guild.name and ns.Inbox.key(guild.name))
-  local g = gkey and db.moments[tostring(gkey)]
-  local held = {}
-  for ckey, e in pairs(type(g) == "table" and g or {}) do
-    if type(ckey) == "string" and type(e) == "table" and type(e.list) == "table" and e.list[1]
-        and type(e.stream) == "string" then
-      local sound = true
-      for _, m in ipairs(e.list) do -- a damaged list is left out whole, never half sent
-        if type(m) ~= "table" or type(m.seq) ~= "number" or type(m.at) ~= "number" or type(m.kind) ~= "string" then
-          sound = false
-          break
-        end
+  local gkey
+  if group then
+    if guild.guild ~= nil then return {} end -- none are sent while the group is in a guild: its nights come from the guild's
+    gkey = M.groupKey(group)
+  else
+    gkey = Export.circleKey(guild)
+  end
+  return ns.Streams.held(gkey and db.moments[gkey], soundMoment)
+end
+
+-- Streams of lines put in one order for the cut: each time the stream whose next line (lowest seq not yet taken) is
+-- oldest. Answers the stream (an index of `held`) for each place, so any first n are each stream's lowest seqs.
+local function inOrder(held)
+  local order, next_ = {}, {}
+  while true do
+    local pick, at
+    for hi, h in ipairs(held) do
+      local m = h.e.list[(next_[hi] or 0) + 1]
+      if m and (not at or m.at < at) then pick, at = hi, m.at end
+    end
+    if not pick then return order end
+    next_[pick] = (next_[pick] or 0) + 1
+    order[#order + 1] = pick
+  end
+end
+
+-- An upper bound on what a chat line takes as JSON: 80 for its fields' names and numbers, its strings, and the
+-- backslashes encoding them adds (cleaned lines hold no control characters). CHAT_HEAD bounds the payload's own fields,
+-- and each batch's.
+Export.CHAT_HEAD = 256
+function Export.chatLineSize(m)
+  local s = m.by .. m.name .. m.text .. m.src
+  return 80 + #s + select(2, s:gsub('["\\]', ""))
+end
+
+-- How many lines, in `order`, are sure to take no more than `budget` bytes of JSON.
+local function linesWithin(held, order, budget)
+  local used, taken = Export.CHAT_HEAD, {}
+  for n, hi in ipairs(order) do
+    if not taken[hi] then used = used + Export.CHAT_HEAD end
+    taken[hi] = (taken[hi] or 0) + 1
+    used = used + Export.chatLineSize(held[hi].e.list[taken[hi]])
+    if used > budget then return n - 1 end
+  end
+  return #order
+end
+
+-- Two stores can hold one game guild's key. Its chat then goes under one slug only: the one Sync.slug names (the latest
+-- inbox's, where that names one), or the latest inbox's when the game names no guild; under none when neither does.
+local function chatSlug(db, slug, gkey)
+  local shared = false
+  for other, g in pairs(db.guilds or {}) do
+    if other ~= slug and Export.circleKey(g) == gkey then shared = true end
+  end
+  if not shared then return true end
+  local mine = ns.Sync.slug()
+  local g = mine and db.guilds[mine]
+  if not (g and Export.circleKey(g) == gkey) then mine = type(ns.inbox) == "table" and ns.inbox.slug or nil end
+  return slug == mine
+end
+
+-- A guild's chat string (formats/chat/README.md section 2): every line this account holds for it. Over `limits` fewer
+-- go, lowest seqs first, and the rest wait for the server's acks. At most three packs, since each is slow at logout: all
+-- that the JSON limit surely takes, then half way to what surely fits even uncompressed, then that. Nil with nothing to
+-- send, which includes either switch being off; nil and a code when it can't be packed.
+function Export.chat(slug, guild, db, limits)
+  limits = limits or Export.LIMITS
+  local Chat = ns.Chat.Store
+  if not Chat.enabled(db) or guild.chatOn == false or type(db.chat) ~= "table" then return nil end
+  local gkey = Export.circleKey(guild)
+  local held = ns.Streams.held(gkey and db.chat[gkey], Chat.sound)
+  if #held == 0 or not chatSlug(db, slug, gkey) then return nil end
+  local order = inOrder(held)
+  local function pack(n)
+    local counts = {}
+    for i = 1, n do counts[order[i]] = (counts[order[i]] or 0) + 1 end
+    local list = Json.array()
+    for hi, h in ipairs(held) do
+      if counts[hi] then
+        local lines = {}
+        for i = 1, counts[hi] do lines[i] = h.e.list[i] end
+        list[#list + 1] = Chat.batch(h.e, h.ckey, lines)
       end
-      if sound then held[#held + 1] = { ckey = ckey, e = e } end
+    end
+    return ns.Pack.pack({ v = 1, t = "chat", guild = slug, chat = list }, limits)
+  end
+  local json = math.min(limits.bytes, Json.MAX_BYTES)
+  local most = linesWithin(held, order, json)
+  -- Uncompressed, base64 makes four characters of three bytes; 256 covers the block headers and the checksum.
+  local least = linesWithin(held, order, math.min(json, math.floor(limits.chars / 4) * 3 - 256))
+  local tried
+  for _, n in ipairs({ most, math.floor((most + least) / 2), least }) do
+    if n > 0 and n ~= tried then
+      tried = n
+      local s, code = pack(n)
+      if s or code ~= "too_large" then return s, code end
     end
   end
-  table.sort(held, function(a, b) return Order.compareBytes(a.ckey, b.ckey) < 0 end)
-  return held
+  return nil, "too_large"
 end
 
 -- Local nights newest first, those not yet copied before those already copied (README section 6).
@@ -126,7 +218,8 @@ local function batches(held, cands, pick)
   return out, count
 end
 
--- The guild's changes payload (README, with by, inbox and dismissed added).
+-- The guild's changes payload (README, with by, inbox and dismissed added). With `opts.group`, a group's: `key` goes in
+-- `group` in place of `guild`, and there is no roster report.
 -- `opts.noRoster` leaves the roster report out and says so in `leftOut` (what goes first when a string is over its limit).
 -- `opts.moments` is the list of batches carried; `opts.noMoments` says they were left out, whole or in part (`leftOut` then
 -- starts with "moments", before "roster").
@@ -134,14 +227,16 @@ function Export.payload(key, guild, opts)
   local dismissed = {}
   for cid in pairs(guild.dismissed or {}) do dismissed[#dismissed + 1] = cid end
   table.sort(dismissed, function(a, b) return Order.compareBytes(a, b) < 0 end)
-  local p = { v = 1, t = "changes", guild = key, changes = Export.changes(guild), dismissed = Json.array(dismissed) }
+  local group = opts and opts.group
+  local p = { v = 1, t = "changes", changes = Export.changes(guild, group), dismissed = Json.array(dismissed) }
+  p[group and "group" or "guild"] = key
   local by = guild.by
   if type(by) == "table" and by.roster and by.name then p.by = { roster = by.roster, name = by.name } end
   local inbox = guild.inbox
   if type(inbox) == "table" then p.inbox = { at = inbox.at or 0, rev = inbox.rev or 0, epoch = guild.epoch or 0 } end
   local left = {}
   if opts and opts.noMoments then left[#left + 1] = "moments" end
-  if type(guild.report) == "table" then
+  if not group and type(guild.report) == "table" then
     if opts and opts.noRoster then left[#left + 1] = "roster" else p.roster = guild.report end
   end
   if #left > 0 then p.leftOut = Json.array(left) end
@@ -153,7 +248,8 @@ end
 -- many as fit; whole nights only), then all the moments, then the roster report; `leftOut` says what went.
 -- Results: the string (or nil and a code), true when the roster was left out, and `info` for the moments:
 -- { held = nights held, sent = nights in the string, moments = moments in it, marks = { { e, first }, ... } }.
--- `opts.db` is the saved data the moments are read from; with none, none are carried.
+-- `opts.db` is the saved data the moments are read from; with none, none are carried. `opts.group`: `key` is a group's
+-- slug and `guild` its store.
 -- The nights chosen last time for a guild, kept while what they depend on has not changed (the tab opens often; a search
 -- repacks the string once per night). The cached choice is only tried first: if the string is now too big the search runs again.
 local chosenBefore = setmetatable({}, { __mode = "k" })
@@ -174,7 +270,8 @@ local function signature(guild, held, limits)
 end
 
 function Export.pack(key, guild, limits, opts)
-  local held = Export.heldMoments(opts and opts.db, guild)
+  local group = opts and opts.group
+  local held = Export.heldMoments(opts and opts.db, guild, group and key)
   local cands = #held > 0 and nightsOf(held) or {}
   local info = { held = #cands, sent = 0, moments = 0, marks = {} }
   local pack = ns.Pack.pack
@@ -199,7 +296,7 @@ function Export.pack(key, guild, limits, opts)
   end
   local function payload(pick, noRoster)
     return Export.payload(key, guild, { moments = count(pick) > 0 and batches(held, cands, pick) or nil,
-      noMoments = count(pick) < #cands, noRoster = noRoster })
+      noMoments = count(pick) < #cands, noRoster = noRoster, group = group })
   end
   local all = {}
   for i = 1, #cands do all[i] = true end
@@ -226,30 +323,59 @@ function Export.pack(key, guild, limits, opts)
     s, code = pack(payload({}, false), limits)
     if s then return done({}, s, false) end
   end
-  if code == "too_large" and type(guild.report) == "table" then
+  if code == "too_large" and not group and type(guild.report) == "table" then
     s, code = pack(payload({}, true), limits)
     if s then return done({}, s, true) end
   end
   return s, code, false, info
 end
 
--- Tintean.out for every guild held. Returns out, and { [key] = code } for a guild that could not be packed
--- (it is left out; the app then keeps what it last read for it).
+-- One circle's string for the export, or nil and a code.
+local function packHeld(db, key, store, group)
+  local s, code
+  -- Guarded for each circle, so that one that can't be packed costs no other its changes.
+  local function pack(moments)
+    return ns.guard("export pack", function()
+      s, code = Export.pack(key, store, Export.LIMITS, { db = moments, group = group })
+    end)
+  end
+  -- Then without the moments: a damaged store of them never costs the circle's changes.
+  if pack(db) or pack(nil) then return s, code end
+  return nil, "error"
+end
+
+-- Tintean.out for every guild held and every active group (`out.groups`, absent when there is none), and each guild's
+-- chat apart (`out.chat`, absent when there is none). Returns out, and { [name] = code } for a string that could not be
+-- packed, a group's name as its moments key (it is left out; the app then keeps what it last read for it).
 function Export.build(db, now, addon)
   local out = { v = 1, at = now, addon = addon, guilds = {} }
   local failed
-  for key, guild in pairs(db.guilds or {}) do
-    local ok, s, code = pcall(function() return Export.pack(key, guild, Export.LIMITS, { db = db }) end)
-    if not ok then -- the moments on their own: a damaged store never costs the guild's changes
-      ok, s, code = pcall(function() return Export.pack(key, guild, Export.LIMITS) end)
-      if not ok then s, code = nil, "error" end
-    end
+  local function fail(name, code)
+    failed = failed or {}
+    failed[name] = code
+  end
+  local function add(list, key, store, group)
+    local s, code = packHeld(db, key, store, group)
     if s then
-      out.guilds[key] = s
+      list[key] = s
     else
-      failed = failed or {}
-      failed[key] = code
+      fail(group and ns.Moments.Store.groupKey(key) or key, code)
     end
   end
+  for key, guild in pairs(db.guilds or {}) do add(out.guilds, key, guild, false) end
+  local groups = {}
+  for slug, g in pairs(ns.Store.activeGroups(db)) do add(groups, slug, g, true) end
+  if next(groups) then out.groups = groups end
+  -- Chat after every string of changes: it is the least that matters, should logout run short.
+  local chat = {}
+  for key, guild in pairs(db.guilds or {}) do
+    -- Guarded for each guild: a fault in its chat costs nothing else.
+    ns.guard("export chat", function()
+      local s, code = Export.chat(key, guild, db, Export.LIMITS)
+      chat[key] = s
+      if code then fail("chat:" .. key, code) end
+    end)
+  end
+  if next(chat) then out.chat = chat end
   return out, failed
 end

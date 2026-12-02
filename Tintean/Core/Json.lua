@@ -121,8 +121,9 @@ function Json.encode(v)
   local out = {}
   local ok, err = pcall(encodeValue, v, 1, out)
   if not ok then
-    if type(err) == "table" then return nil, err.reason end
-    return nil, "bad_value"
+    local reason = type(err) == "table" and err.reason or nil
+    if ns.noteError then ns.noteError("Json.encode", reason or err) end -- our own records: this is a bug
+    return nil, reason or "bad_value"
   end
   local s = concat(out)
   if #s > MAX_BYTES then return nil, "too_big" end

@@ -30,14 +30,14 @@ for i = 1, #DIGITS do POS[DIGITS:sub(i, i)] = i - 1 end
 local ssub, sbyte, sfind = string.sub, string.byte, string.find
 
 local function base64encode(s)
-  local ok, out = ns.try(function() return C_EncodingUtil.EncodeBase64(s) end)
+  local ok, out = ns.Codec.game("base64 write", "EncodeBase64", s)
   if ok and type(out) == "string" then return out end
 end
 
 local function base64decode(s)
   -- Canonical only; the game's decoder is not asked to judge anything else.
   if #s == 0 or #s % 4 ~= 0 or not sfind(s, "^[A-Za-z0-9+/]+=?=?$") then return nil end
-  local ok, out = ns.try(function() return C_EncodingUtil.DecodeBase64(s) end)
+  local ok, out = ns.Codec.game(nil, "DecodeBase64", s) -- untrusted input: a refusal isn't recorded
   if ok and type(out) == "string" then return out end
 end
 

@@ -17,11 +17,6 @@ ns.Edit = Edit
 local Json, Store, Validate, Sync, Checks = ns.Json, ns.Store, ns.Validate, ns.Sync, ns.Checks
 local null = Json.null
 
-local function wall()
-  local ok, t = ns.try(time)
-  return ok and type(t) == "number" and t or 0
-end
-
 local function refuse(reason) return "refused: " .. reason end
 
 local function fold(s) return (tostring(s):gsub("%-", " ")) end
@@ -62,7 +57,7 @@ end
 local function merged(cur, fields)
   local out = {}
   for k, v in pairs(bodyOf(cur)) do
-    if k ~= "counts" and k ~= "name" then out[k] = v end
+    if k ~= "counts" and k ~= "asks" and k ~= "name" then out[k] = v end
   end
   for k, v in pairs(fields or {}) do out[k] = v end
   return out
@@ -74,12 +69,15 @@ local function ended(b, now)
   return type(b.starts) == "number" and b.starts + (type(b.minutes) == "number" and b.minutes or 0) * 60 < now
 end
 
--- The edit itself. Returns "sent", "kept" or "refused: <reason>".
--- `group`: a sign-up on a group's event. It is kept in `mine` and never sent to guildmates (decisions.md M33.12, 11.3): the
--- desktop app (or the paste) takes it up from the export, and the server's own checks are the rules, so Checks.rules is skipped.
-local function make(g, me, name, kind, id, body, deleted, ack, group)
-  local now = wall()
-  local cur = Store.currentIn(g, group, kind, id)
+-- The edit itself, in circle `c`. Returns "sent", "kept" or "refused: <reason>".
+-- `mine`: a sign-up on a group's event shown in the guild (Sync.shared). It is kept in `mine` and never sent to guildmates
+-- (decisions.md M33.12, 11.3): the desktop app (or the paste) takes it up from the export, and the server's own checks are
+-- the rules, so Checks.rules is skipped. An edit in a group's circle is an ordinary one, checked by that circle's roster
+-- and sent on the group's channel ("kept" while the character isn't in it).
+local function make(c, me, name, kind, id, body, deleted, ack, mine)
+  local g = c.g
+  local now = time()
+  local cur = Store.currentIn(g, mine, kind, id)
   local base, prev = 0, null
   local epoch, rebase = g.epoch or 0, nil
   if cur and cur.pending then
@@ -101,7 +99,8 @@ local function make(g, me, name, kind, id, body, deleted, ack, group)
   local res = Validate.check(change, now)
   if not res.ok then return refuse("invalid") end
   if name ~= Checks.rosterName(bodyOf(me)) then return refuse("forbidden") end
-  local why = not group and Checks.rules(g, res.change, { now = now, rank = Checks.gameRank }) or nil
+  local ctx = { now = now, rank = c.kind == "guild" and Checks.gameRank or nil, group = c.slug }
+  local why = not mine and Checks.rules(g, res.change, ctx) or nil
   if why == "forbidden" then
     return refuse((kind == "event" or kind == "bulletin" or kind == "ranks") and "not_officer" or "invalid")
   elseif why == "unknown_author" then
@@ -110,47 +109,50 @@ local function make(g, me, name, kind, id, body, deleted, ack, group)
     return refuse("invalid")
   end
   local opts = { own = true, counters = Sync.counters, rebase = rebase }
-  local status = group and Store.applyMinePending(g, res.change, now, opts) or Store.applyPending(g, res.change, now, opts)
+  local status = mine and Store.applyMinePending(g, res.change, now, opts) or Store.applyPending(g, res.change, now, opts)
   if status ~= "stored" then return refuse(tostring(status)) end
   Sync.touch()
-  if group then return "kept" end
-  return Sync.sendOwn(g.pending[Store.slot(kind, id)]) and "sent" or "kept"
+  if mine then return "kept" end
+  return Sync.sendOwn(g.pending[Store.slot(kind, id)], Sync.circle(c.kind, c.slug)) and "sent" or "kept"
 end
 
--- The guild and me, or a refusal.
-local function start()
-  local g = Sync.guild()
-  if not g then return nil, nil, nil, refuse("no_guild") end
-  local me, name = Edit.me(g)
+-- The circle and me, or a refusal: my group `slug`'s, or with none the guild's. An edit of an event names its circle.
+local function start(slug)
+  local c = Sync.find(slug)
+  if not c then return nil, nil, nil, refuse("no_guild") end
+  local me, name = Edit.me(c.g)
   if not me then return nil, nil, nil, refuse("not_on_roster") end
-  return g, me, name
+  return c, me, name
 end
 
--- A guild event I may act on: held, live and the guild's own. Returns the record or a refusal.
-local function ownEvent(g, id, groupOk)
-  local ev = Store.current(g, "event", id)
-  if not live(ev) then return nil, refuse("not_held") end
-  local grp = bodyOf(ev).group
-  if grp ~= nil and grp ~= null and not groupOk then return nil, refuse("group_event") end
+-- An event I may act on: held, live, the copy on screen (Sync.hidden), and the circle's own (not a group's shown in the
+-- guild). Returns the record or a refusal.
+local function ownEvent(c, id, sharedOk)
+  local ev = Store.current(c.g, "event", id)
+  if not live(ev) or Sync.hidden(c, id) then return nil, refuse("not_held") end
+  if Sync.shared(c, bodyOf(ev)) and not sharedOk then return nil, refuse("group_event") end
   return ev
 end
 
 Edit.GROUP_NOTE = 120
 
 -- Sign up (or change a sign-up) as me. `extra`: role, note, and `ack` (the refs of warnings shown, Words.lua).
--- A group's event takes it only from a character `mine.may` lists, with a note of at most 120 letters ("refused: note").
-function Edit.signUp(eventId, status, extra)
-  local g, me, name, no = start()
+-- A group's event takes a note of at most 120 letters ("refused: note"); one shown in the guild takes a sign-up only from
+-- a character `mine.may` lists. `slug`: the event's circle, here and below (nil: the guild's).
+function Edit.signUp(eventId, status, extra, slug)
+  local c, me, name, no = start(slug)
   if no then return no end
-  local ev, bad = ownEvent(g, eventId, Store.mayOf(g, eventId, me.id))
+  local g = c.g
+  local ev, bad = ownEvent(c, eventId, Store.mayOf(g, eventId, me.id) and not Sync.closed(c, eventId))
   if bad then return bad end
   local b = bodyOf(ev)
-  local group = b.group ~= nil and b.group ~= null
-  if group and type(extra) == "table" and type(extra.note) == "string" and ns.Text.letters(extra.note) > Edit.GROUP_NOTE then
+  local shared = Sync.shared(c, b)
+  if (shared or c.kind == "group") and type(extra) == "table" and type(extra.note) == "string"
+      and ns.Text.letters(extra.note) > Edit.GROUP_NOTE then
     return refuse("note")
   end
   if b.cancelled == true then return refuse("cancelled") end
-  if ended(b, wall()) then return refuse("ended") end
+  if ended(b, time()) then return refuse("ended") end
   local id = eventId .. ":" .. me.id
   local fields = { event = eventId, roster = me.id, status = status }
   local ack
@@ -159,16 +161,20 @@ function Edit.signUp(eventId, status, extra)
   end
   -- A held "<event>:c:<character>" sign-up is for a member with no roster row (README); I have one, so it is
   -- someone else's record and is not looked for here.
-  local cur = Store.currentIn(g, group, "signup", id)
+  local cur = Store.currentIn(g, shared, "signup", id)
+  -- This edit takes the place of my pending one. With the same answer it keeps what I pressed to accept there: without
+  -- it the server, which may never see that one, would refuse the whole sign-up.
+  if not ack and cur and cur.pending and cur.own and bodyOf(cur).status == status then ack = cur.ack end
   local body = merged(live(cur) and cur or nil, fields)
   if body.note == nil then body.note = null end -- README: the sign-up's fields are always all there
-  return make(g, me, name, "signup", id, body, false, ack, group)
+  return make(c, me, name, "signup", id, body, false, ack, shared)
 end
 
--- Mark a bulletin seen, as me (a create only: once seen, it stays).
-function Edit.seen(bulletinId)
-  local g, me, name, no = start()
+-- Mark a bulletin of circle `slug` (nil: the guild's) seen, as me (a create only: once seen, it stays).
+function Edit.seen(bulletinId, slug)
+  local c, me, name, no = start(slug)
   if no then return no end
+  local g = c.g
   if not live(Store.current(g, "bulletin", bulletinId)) then return refuse("not_held") end
   local id = bulletinId .. ":" .. me.id
   if live(Store.current(g, "seen", id)) then return refuse("already_seen") end
@@ -178,22 +184,23 @@ function Edit.seen(bulletinId)
   if type(person) == "string" and live(Store.current(g, "seen", bulletinId .. ":p:" .. person)) then
     return refuse("already_seen")
   end
-  return make(g, me, name, "seen", id, { bulletin = bulletinId, roster = me.id }, false)
+  return make(c, me, name, "seen", id, { bulletin = bulletinId, roster = me.id }, false)
 end
 
--- Create an event: `fields` gives title, activity, starts and minutes (README), and any others. Returns the status and the id.
-function Edit.createEvent(fields)
-  local g, me, name, no = start()
+-- Create an event: `fields` gives title, activity, starts and minutes (README), and any others. Returns the status and
+-- the id.
+function Edit.createEvent(fields, slug)
+  local c, me, name, no = start(slug)
   if no then return no end
   local id = ns.Ids.uuid()
-  return make(g, me, name, "event", id, merged(nil, fields), false), id
+  return make(c, me, name, "event", id, merged(nil, fields), false), id
 end
 
 -- Change some fields of an event (null clears one).
-function Edit.editEvent(id, fields)
-  local g, me, name, no = start()
+function Edit.editEvent(id, fields, slug)
+  local c, me, name, no = start(slug)
   if no then return no end
-  local ev, bad = ownEvent(g, id)
+  local ev, bad = ownEvent(c, id)
   if bad then return bad end
   if bodyOf(ev).cancelled == true then
     -- A held cancelled event takes only a reopen (README, Cancelling and reopening): {cancelled = false} and nothing else,
@@ -204,57 +211,57 @@ function Edit.editEvent(id, fields)
     local b = bodyOf(ev)
     -- `<=` is deliberate: the server reopens only while now < starts + duration, so at the end second it refuses (invalid,
     -- body.cancelled). Do not change it to `<`.
-    if type(b.starts) == "number" and b.starts + (type(b.minutes) == "number" and b.minutes or 0) * 60 <= wall() then
+    if type(b.starts) == "number" and b.starts + (type(b.minutes) == "number" and b.minutes or 0) * 60 <= time() then
       return refuse("ended")
     end
   end
-  return make(g, me, name, "event", id, merged(ev, fields), false)
+  local body = merged(ev, fields)
+  -- A group's own events name it in the feed; a change leaves the name out (README, In a group's feed).
+  if c.kind == "group" then body.group = null end
+  return make(c, me, name, "event", id, body, false)
 end
 
-function Edit.cancelEvent(id) return Edit.editEvent(id, { cancelled = true }) end
+function Edit.cancelEvent(id, slug) return Edit.editEvent(id, { cancelled = true }, slug) end
 
 -- Reopen sends the whole held body with `cancelled = false`, on top of the cancelling edit. Undo (just cancelled, not yet
 -- pulled) is the same edit: a new one on the cancelling one, never a deletion of it.
-function Edit.reopenEvent(id) return Edit.editEvent(id, { cancelled = false }) end
+function Edit.reopenEvent(id, slug) return Edit.editEvent(id, { cancelled = false }, slug) end
 Edit.undoCancel = Edit.reopenEvent
 
 -- The game has no way to delete an event: the site does that (a cancelled event only).
 
-function Edit.createBulletin(fields)
-  local g, me, name, no = start()
+function Edit.createBulletin(fields, slug)
+  local c, me, name, no = start(slug)
   if no then return no end
   local id = ns.Ids.uuid()
-  return make(g, me, name, "bulletin", id, merged(nil, fields), false), id
+  return make(c, me, name, "bulletin", id, merged(nil, fields), false), id
 end
 
-function Edit.editBulletin(id, fields)
-  local g, me, name, no = start()
+function Edit.editBulletin(id, fields, slug)
+  local c, me, name, no = start(slug)
   if no then return no end
-  local b = Store.current(g, "bulletin", id)
+  local b = Store.current(c.g, "bulletin", id)
   if not live(b) then return refuse("not_held") end
-  return make(g, me, name, "bulletin", id, merged(b, fields), false)
+  return make(c, me, name, "bulletin", id, merged(b, fields), false)
 end
 
-function Edit.takeDownBulletin(id)
-  local g, me, name, no = start()
+function Edit.takeDownBulletin(id, slug)
+  local c, me, name, no = start(slug)
   if no then return no end
-  if not live(Store.current(g, "bulletin", id)) then return refuse("not_held") end
-  return make(g, me, name, "bulletin", id, nil, true)
+  if not live(Store.current(c.g, "bulletin", id)) then return refuse("not_held") end
+  return make(c, me, name, "bulletin", id, nil, true)
 end
 
 ---------------------------------------------------------------------------------------------- rank names
 
 -- The game's rank names in rank order (nil where the game gives none), or nil when it cannot say.
 local function gameRanks()
-  local ok, n = ns.try(GuildControlGetNumRanks)
-  if not ok or type(n) ~= "number" or n < 1 then return nil end
+  local n = GuildControlGetNumRanks()
+  if type(n) ~= "number" or n < 1 then return nil end
   local names = {}
   for i = 1, math.min(n, 10) do
-    local ok2, s = ns.try(GuildControlGetRankName, i)
-    if ok2 and type(s) == "string" then
-      local secret, v = ns.try(issecretvalue, s)
-      if not (secret and v == true) and s ~= "" then names[i] = s end
-    end
+    local s = GuildControlGetRankName(i)
+    if type(s) == "string" and not ns.secret(s) and s ~= "" then names[i] = s end
   end
   return names, math.min(n, 10)
 end
@@ -262,11 +269,11 @@ end
 -- One edit with `names` when the game's differ from what is held (or pending). Returns the status, or nil
 -- when nothing needed saying.
 function Edit.syncRanks()
-  local g, me, name, no = start()
+  local c, me, name, no = start()
   if no then return no end
   local names, n = gameRanks()
   if not names then return nil end
-  local held = bodyOf(Store.current(g, "ranks", "ranks")).names
+  local held = bodyOf(Store.current(c.g, "ranks", "ranks")).names
   local differ = false
   local out = {}
   for i = 1, n do
@@ -276,7 +283,7 @@ function Edit.syncRanks()
     if names[i] ~= nil and names[i] ~= h then differ = true end
   end
   if not differ then return nil end
-  return make(g, me, name, "ranks", "ranks", { names = Json.array(out) }, false)
+  return make(c, me, name, "ranks", "ranks", { names = Json.array(out) }, false)
 end
 
 Edit.RANKS_DELAY = 60
@@ -292,7 +299,7 @@ function Edit.ranksOnce(attempt)
   if not g or not Edit.me(g) or not gameRanks() then
     attempt = (attempt or 1)
     if attempt < Edit.RANKS_TRIES and C_Timer and C_Timer.After then
-      ns.try(C_Timer.After, Edit.RANKS_RETRY, function() ns.try(Edit.ranksOnce, attempt + 1) end)
+      C_Timer.After(Edit.RANKS_RETRY, ns.guarded("Edit ranks retry", function() Edit.ranksOnce(attempt + 1) end))
     end
     return nil
   end
@@ -305,9 +312,9 @@ end
 local frame = type(CreateFrame) == "function" and CreateFrame("Frame") or nil
 if frame then
   frame:RegisterEvent("PLAYER_LOGIN")
-  frame:SetScript("OnEvent", function()
+  ns.onEvent(frame, "Edit", function()
     if C_Timer and C_Timer.After then
-      ns.try(C_Timer.After, Edit.RANKS_DELAY, function() ns.try(Edit.ranksOnce) end)
+      C_Timer.After(Edit.RANKS_DELAY, ns.guarded("Edit ranks", function() Edit.ranksOnce() end))
     end
   end)
 end

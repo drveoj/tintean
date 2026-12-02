@@ -18,13 +18,24 @@ local KNOWN = string.char(43, 201, 204, 43, 73, 77, 204, 83, 40, 78, 205, 73, 21
 
 local sbyte = string.byte
 
-local function gameCompress(s)
-  return C_EncodingUtil.CompressString(s, Enum.CompressionMethod.Deflate)
+-- One C_EncodingUtil call (new, and it throws on what it can't take): ok, then its answer. False on a client without it.
+-- A failure is recorded under `where`. With no `where` it is an expected answer and isn't (M41.2, rule 3c): reading
+-- untrusted input, and the self-test.
+function Codec.game(where, name, ...)
+  local fn = type(C_EncodingUtil) == "table" and C_EncodingUtil[name]
+  if type(fn) ~= "function" then return false end
+  if where then return ns.call(where, fn, ...) end
+  return pcall(fn, ...) -- each of these calls answers one value
 end
 
-local function gameDecompress(s)
-  return C_EncodingUtil.DecompressString(s, Enum.CompressionMethod.Deflate)
+local function gameDeflate(where, name, s)
+  local methods = type(Enum) == "table" and Enum.CompressionMethod
+  if not methods then return false end
+  return Codec.game(where, name, s, methods.Deflate)
 end
+
+local function gameCompress(s, where) return gameDeflate(where, "CompressString", s) end
+local function gameDecompress(s) return gameDeflate(nil, "DecompressString", s) end
 
 local function framing(out)
   local a, b = sbyte(out, 1, 2)
@@ -39,16 +50,16 @@ end
 function Codec.selfTest()
   local st = { readRaw = false, writeRaw = false, readsOwn = false, framing = "none" }
 
-  local ok, got = ns.try(gameDecompress, KNOWN)
+  local ok, got = gameDecompress(KNOWN)
   st.readRaw = ok and got == SAMPLE
 
-  local ok2, comp = ns.try(gameCompress, SAMPLE)
+  local ok2, comp = gameCompress(SAMPLE)
   if ok2 and type(comp) == "string" then
     if ns.Inflate.inflate(comp, 4096) == SAMPLE then
       -- Raw is decided by our Inflate alone; whether the game reads it back is reported apart.
       st.framing = "raw"
       st.writeRaw = true
-      local ok3, back = ns.try(gameDecompress, comp)
+      local ok3, back = gameDecompress(comp)
       st.readsOwn = ok3 and back == SAMPLE
     else
       st.framing = framing(comp)
@@ -67,7 +78,7 @@ function Codec.inflate(data, cap, wire)
   cap = cap or ns.Inflate.DEFAULT_CAP
   local st = Codec.status
   if not wire and st and st.useGameRead then
-    local ok, res = ns.try(gameDecompress, data)
+    local ok, res = gameDecompress(data)
     if ok and type(res) == "string" then
       if #res > cap then return nil, "too_big" end
       return res
@@ -81,7 +92,7 @@ end
 function Codec.deflate(s)
   local st = Codec.status
   if st and st.useGameWrite then
-    local ok, res = ns.try(gameCompress, s)
+    local ok, res = gameCompress(s, "codec write")
     if ok and type(res) == "string" and ns.Inflate.inflate(res, #s) == s then return res end
   end
   return ns.Deflate.stored(s)

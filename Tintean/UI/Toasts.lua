@@ -8,7 +8,6 @@ ns = ns or {}
 local UI = ns.UI
 local Frame, A = UI.Frame, UI.Arrivals
 local C = UI.COLORS
-local try, call = function(...) return ns.try(...) end, Frame.call
 
 local T = {}
 UI.Toasts = T
@@ -17,11 +16,6 @@ local W, H, STEP, TOP, MAX, SHOWN_FOR = 360, 56, 64, 120, 3, 10
 local queue, up, pool = {}, {}, {}
 local reminded, arrivals = {}, {}
 local loginAt, loginDone, beat = nil, false, 0
-
-local function now()
-  local ok, t = try(time)
-  return ok and type(t) == "number" and t or 0
-end
 
 -- A line in the player's own chat frame, with the README's way to open (no link type is used until one is confirmed).
 function T.say(text)
@@ -32,63 +26,57 @@ end
 
 local function mini(parent, w, h, label, fn, look)
   local b = Frame.button(parent, w, h, fn)
-  if not b then return nil end
-  b.edge, b.face = Frame.fill(b, C.line, "BACKGROUND"), Frame.fill(b, C.line, "BACKGROUND")
-  call(b.edge, "SetAllPoints")
-  call(b.face, "SetPoint", "TOPLEFT", 1, -1)
-  call(b.face, "SetPoint", "BOTTOMRIGHT", -1, 1)
-  call(b.face, "SetDrawLayer", "BACKGROUND", 1)
+  Frame.faces(b)
   Frame.feel(b)
   b.label = Frame.text(b, 12, look and C.body or C.muted)
-  call(b.label, "SetPoint", "CENTER")
-  call(b.label, "SetText", label)
+  b.label:SetPoint("CENTER")
+  b.label:SetText(label)
   b.look = look
   b.anchor = { "CENTER", 0, 0 }
-  if not look then call(b.edge, "Hide"); call(b.face, "Hide") end
+  if not look then b.edge:Hide(); b.face:Hide() end
   Frame.paint(b)
   return b
 end
 
 local function make()
-  local ok, f = try(CreateFrame, "Frame", nil, UIParent)
-  if not ok or type(f) ~= "table" then return nil end
-  call(f, "SetSize", W, H)
-  call(f, "SetFrameStrata", "HIGH")
-  call(Frame.fill(f, C.outer, "BACKGROUND"), "SetAllPoints")
+  local f = CreateFrame("Frame", nil, UIParent)
+  f:SetSize(W, H)
+  f:SetFrameStrata("HIGH")
+  Frame.fill(f, C.outer, "BACKGROUND"):SetAllPoints()
   local face = Frame.fill(f, C.surface, "BACKGROUND")
-  call(face, "SetPoint", "TOPLEFT", 1, -1)
-  call(face, "SetPoint", "BOTTOMRIGHT", -1, 1)
-  call(face, "SetDrawLayer", "BACKGROUND", 1)
+  face:SetPoint("TOPLEFT", 1, -1)
+  face:SetPoint("BOTTOMRIGHT", -1, 1)
+  face:SetDrawLayer("BACKGROUND", 1)
   local bar = Frame.fill(f, C.gold, "BACKGROUND") -- the gold bar on the left edge
-  call(bar, "SetPoint", "TOPLEFT", 1, -1)
-  call(bar, "SetPoint", "BOTTOMLEFT", 1, 1)
-  call(bar, "SetWidth", 3)
-  call(bar, "SetDrawLayer", "BACKGROUND", 2)
+  bar:SetPoint("TOPLEFT", 1, -1)
+  bar:SetPoint("BOTTOMLEFT", 1, 1)
+  bar:SetWidth(3)
+  bar:SetDrawLayer("BACKGROUND", 2)
   f.frame = Frame.fill(f, C.lineStrong, "ARTWORK")
-  call(f.frame, "SetSize", 38, 38)
-  call(f.frame, "SetPoint", "LEFT", 13, 0)
+  f.frame:SetSize(38, 38)
+  f.frame:SetPoint("LEFT", 13, 0)
   f.pic = Frame.fill(f, C.ground, "ARTWORK")
-  call(f.pic, "SetSize", 36, 36)
-  call(f.pic, "SetPoint", "LEFT", 14, 0)
-  call(f.pic, "SetDrawLayer", "ARTWORK", 1)
+  f.pic:SetSize(36, 36)
+  f.pic:SetPoint("LEFT", 14, 0)
+  f.pic:SetDrawLayer("ARTWORK", 1)
   f.title, f.line = Frame.text(f, 14, C.title), Frame.text(f, 12, C.muted)
   for _, fs in ipairs({ f.title, f.line }) do
-    call(fs, "SetWidth", 200)
-    call(fs, "SetWordWrap", false)
+    fs:SetWidth(200)
+    fs:SetWordWrap(false)
   end
-  call(f.title, "SetPoint", "TOPLEFT", 60, -11)
-  call(f.line, "SetPoint", "TOPLEFT", 60, -32)
+  f.title:SetPoint("TOPLEFT", 60, -11)
+  f.line:SetPoint("TOPLEFT", 60, -32)
   f.open = mini(f, 56, 26, A.TEXT.open, function() T.open(f) end, { bg = C.ground, edge = C.lineStrong })
-  call(f.open, "SetPoint", "RIGHT", -36, 0)
+  f.open:SetPoint("RIGHT", -36, 0)
   f.close = mini(f, 24, 24, "×", function() T.close(f) end, nil)
-  call(f.close, "SetPoint", "RIGHT", -8, 0)
+  f.close:SetPoint("RIGHT", -8, 0)
   return f
 end
 
 local function layout()
   for i, f in ipairs(up) do
-    call(f, "ClearAllPoints")
-    call(f, "SetPoint", "TOP", UIParent, "TOP", 0, -(TOP + (i - 1) * STEP))
+    f:ClearAllPoints()
+    f:SetPoint("TOP", UIParent, "TOP", 0, -(TOP + (i - 1) * STEP))
   end
 end
 
@@ -96,7 +84,7 @@ function T.close(f)
   for i, g in ipairs(up) do
     if g == f then table.remove(up, i); break end
   end
-  call(f, "Hide")
+  f:Hide()
   pool[#pool + 1] = f
   layout()
 end
@@ -105,27 +93,26 @@ function T.open(f)
   local t = f.toast
   T.close(f)
   if t and t.kind == "event" and UI.EventsTab and UI.EventsTab.open then
-    try(UI.EventsTab.open, t.id)
+    UI.EventsTab.open(t.id, t.slug)
   elseif t then
-    try(Frame.show, "bulletins")
+    Frame.show("bulletins")
   end
 end
 
 local function show(t)
   local f = table.remove(pool) or make()
-  if not f then return end
-  f.toast, f.until_ = t, now() + SHOWN_FOR
-  call(f.title, "SetText", t.title)
-  call(f.line, "SetText", t.line)
+  f.toast, f.until_ = t, time() + SHOWN_FOR
+  f.title:SetText(t.title)
+  f.line:SetText(t.line)
   local l, r, tp, b = UI.Art.place(t.art) -- the campfire's when the event has no place painting
-  call(f.pic, "SetTexture", UI.Art.path(UI.Art.PLACES))
-  call(f.pic, "SetTexCoord", l, r, tp, b)
+  f.pic:SetTexture(UI.Art.path(UI.Art.PLACES))
+  f.pic:SetTexCoord(l, r, tp, b)
   up[#up + 1] = f
   layout()
-  call(f, "Show")
+  f:Show()
 end
 
--- Toasts that wait, in order. A toast is { kind, id, title, line, art }.
+-- Toasts that wait, in order. A toast is { kind, id, slug (an event's circle), title, line, art }.
 function T.add(t)
   if #queue < 20 then queue[#queue + 1] = t end
   T.pump()
@@ -133,7 +120,7 @@ end
 
 -- Out of combat (a doubt counts as combat): shows what waits, up to three at once, and takes down what has had ten seconds.
 function T.pump()
-  local t = now()
+  local t = time()
   for i = #up, 1, -1 do
     if up[i].until_ <= t then T.close(up[i]) end
   end
@@ -147,7 +134,7 @@ end
 function T.chime()
   if type(PlaySound) ~= "function" or type(SOUNDKIT) ~= "table" then return end
   local id = SOUNDKIT.UI_BNET_TOAST
-  if type(id) == "number" then try(PlaySound, id) end
+  if type(id) == "number" then ns.call("toast sound", PlaySound, id) end
 end
 
 ---------------------------------------------------------------------------------------------- what raises them
@@ -155,6 +142,10 @@ end
 -- Sync calls this once for an event or bulletin first held from a guildmate (their live edit or the website's record).
 function T.arrived(g, rec)
   local env = Frame.env()
+  for _, c in ipairs(UI.circles(env)) do
+    if c.g == g then env.circle = c end
+  end
+  if not env.circle then return end -- not a circle of this character's
   env.guild = g
   local a = A.arrival(env, rec)
   if not a then return end
@@ -170,8 +161,10 @@ function T.flush()
     for _, l in ipairs(A.batch(list)) do T.say(l) end
   end
   local env = Frame.env()
-  if type(env.guild) == "table" and not ns.closed(InCombatLockdown) then
-    for _, l in ipairs(UI.Notices.chat(env.guild, env.now, A.on("chatLine"))) do T.say(l) end
+  if not ns.closed(InCombatLockdown) then
+    for _, c in ipairs(UI.circles(env)) do
+      for _, l in ipairs(UI.Notices.chat(c.g, env.now, A.on("chatLine"))) do T.say(l) end
+    end
   end
 end
 
@@ -182,7 +175,8 @@ function T.tick()
   beat = beat + 1
   if beat % 5 ~= 0 then return end
   local env = Frame.env()
-  if type(env.guild) ~= "table" then return end
+  local circles = UI.circles(env)
+  if #circles == 0 then return end
   if A.on("remind15") then
     for _, r in ipairs(A.reminders(env, reminded)) do
       reminded[r.key] = true
@@ -190,21 +184,22 @@ function T.tick()
       if A.on("toast") then T.add(r.toast) end
     end
   end
-  if not loginDone and loginAt and env.now >= loginAt and next(env.guild.records or {}) ~= nil and not ns.closed(InCombatLockdown) then
+  if not loginDone and loginAt and env.now >= loginAt and UI.anyRecords(circles) and not ns.closed(InCombatLockdown) then
     loginDone = true
     local line = A.on("loginReminder") and A.login(env) or nil
     if line then T.say(line) end
   end
 end
 
-ns.arrived = function(...) return try(T.arrived, ...) end
+-- Its own guard: Sync calls it while taking records in, and what fails here mustn't stop the rest.
+ns.arrived = ns.guarded("Toasts arrived", T.arrived)
 
 if type(CreateFrame) == "function" then
   local ev = CreateFrame("Frame")
   ev:RegisterEvent("PLAYER_LOGIN")
-  ev:SetScript("OnEvent", function()
-    loginAt = now() + 10
-    if C_Timer and C_Timer.NewTicker then try(C_Timer.NewTicker, 1, function() try(T.tick) end) end
+  ns.onEvent(ev, "Toasts", function()
+    loginAt = time() + 10
+    if C_Timer and C_Timer.NewTicker then C_Timer.NewTicker(1, ns.guarded("Toasts tick", function() T.tick() end)) end
   end)
 end
 

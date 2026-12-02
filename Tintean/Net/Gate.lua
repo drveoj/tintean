@@ -7,24 +7,28 @@ ns = ns or {}
 local Gate = {}
 ns.Gate = Gate
 
-local function restricted(kind)
-  return function() return C_RestrictedActions.IsAddOnRestrictionActive(Enum.AddOnRestrictionType[kind]) end
+-- Whether a restriction is on, as the game says (new, and not on every client): ok, its answer.
+function Gate.restriction(kind)
+  local types = Enum and Enum.AddOnRestrictionType
+  if not types then return false end
+  local api = C_RestrictedActions
+  return ns.call("restriction", api and api.IsAddOnRestrictionActive, types[kind])
 end
 
--- In the order they are asked; the first that is shut names the reason.
+-- In the order they are asked; the first that is shut names the reason. Each answers ok, the game's answer.
 Gate.CHECKS = {
-  { "lockdown", function() return C_ChatInfo.InChatMessagingLockdown() end },
-  { "instance", function() return IsInInstance() end },
-  { "combat", function() return InCombatLockdown() end },
-  { "encounter", restricted("Encounter") },
-  { "chat", restricted("Chat") },
+  { "lockdown", function() return ns.call("chat lockdown", C_ChatInfo and C_ChatInfo.InChatMessagingLockdown) end },
+  { "instance", function() return true, (IsInInstance()) end },
+  { "combat", function() return true, InCombatLockdown() end },
+  { "encounter", function() return Gate.restriction("Encounter") end },
+  { "chat", function() return Gate.restriction("Chat") end },
 }
 
 -- The reason sending is shut ("lockdown", "instance", "combat", "encounter", "chat"), or nil when it is open.
 -- A check that could not be read at all names "unknown" (still shut).
 function Gate.reason()
   for _, check in ipairs(Gate.CHECKS) do
-    local ok, v = ns.try(check[2])
+    local ok, v = check[2]()
     if not (ok and v == false) then return (ok and v == true) and check[1] or "unknown" end
   end
   return nil
@@ -33,7 +37,7 @@ end
 -- Whether the Encounter restriction is on (a boss fight), asked on its own: reason() names whichever shut check
 -- comes first, and an instance or combat check comes before it.
 function Gate.encounter()
-  local ok, v = ns.try(restricted("Encounter"))
+  local ok, v = Gate.restriction("Encounter")
   return ok and v == true
 end
 

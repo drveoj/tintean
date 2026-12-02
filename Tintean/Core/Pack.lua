@@ -25,13 +25,8 @@ Pack.WORDS = {
 
 local function fail(code) return nil, code, Pack.WORDS[code] end
 
-local function base64decode(s)
-  local ok, out = ns.try(function() return C_EncodingUtil.DecodeBase64(s) end)
-  if ok and type(out) == "string" then return out end
-end
-
-local function base64encode(s)
-  local ok, out = ns.try(function() return C_EncodingUtil.EncodeBase64(s) end)
+local function base64(where, name, s)
+  local ok, out = ns.Codec.game(where, name, s)
   if ok and type(out) == "string" then return out end
 end
 
@@ -50,7 +45,7 @@ local function unpackAny(text, allowInbox)
   if #body > Pack.MAX_CHARS then return fail("too_large") end
   if body == "" or #body % 4 ~= 0 or not body:find("^[A-Za-z0-9+/]+=?=?$") then return fail("truncated") end
 
-  local bytes = base64decode(body)
+  local bytes = base64(nil, "DecodeBase64", body) -- untrusted: a refusal is an answer
   if not bytes then return fail("truncated") end
   if #bytes < 5 then return fail("truncated") end
   local packed = bytes:sub(1, -5)
@@ -65,7 +60,10 @@ local function unpackAny(text, allowInbox)
   if not ns.Json.isObject(v) then return fail("invalid") end
   if not isInt(v.v) or v.v < 1 then return fail("invalid") end
   if v.v > 1 then return fail("newer") end
-  if type(v.guild) ~= "string" then return fail("invalid") end
+  -- A group's inbox payload names itself in `group`; its `guild` is the guild it is in, or null (formats/game.md section 12).
+  -- So does a group's changes payload, in place of `guild` (section 13), and a copy of a group from the website.
+  local ofGroup = type(v.group) == "string" and (v.t == "changes" or v.t == "records" or (allowInbox and v.t == "inbox"))
+  if type(v.guild) ~= "string" and not ofGroup then return fail("invalid") end
   if v.t == "changes" and ns.Json.isArray(v.changes) then return v end
   if v.t == "records" and ns.Json.isArray(v.records) then return v end
   if allowInbox and v.t == "inbox" and ns.Json.isArray(v.records) then return v end
@@ -82,13 +80,13 @@ function Pack.unpackInbox(text) return unpackAny(text, true) end
 function Pack.pack(payload, limits)
   local maxChars = limits and limits.chars or Pack.MAX_CHARS
   local maxBytes = limits and limits.bytes or Pack.MAX_BYTES
-  local json = ns.Json.encode(payload)
-  if not json then return fail("invalid") end
+  local json, why = ns.Json.encode(payload)
+  if not json then return fail(why == "too_big" and "too_large" or "invalid") end
   if #json > maxBytes then return fail("too_large") end
   local packed = ns.Codec.deflate(json)
   local crc = ns.Crc32.of(packed)
   local tail = schar(floor(crc / 16777216) % 256, floor(crc / 65536) % 256, floor(crc / 256) % 256, crc % 256)
-  local b64 = base64encode(packed .. tail)
+  local b64 = base64("base64 write", "EncodeBase64", packed .. tail)
   if not b64 then return fail("invalid") end
   if #b64 > maxChars then return fail("too_large") end
   return Pack.PREFIX .. b64
@@ -105,10 +103,9 @@ ns.registerDebug("paste", function(args)
     ns.out(ns.tag .. " no string. Add one after the command.")
     return
   end
-  local _, t0 = ns.try(debugprofilestop)
+  local t0 = debugprofilestop()
   local payload, _, words = Pack.unpack(text)
-  local _, t1 = ns.try(debugprofilestop)
-  local ms = (type(t0) == "number" and type(t1) == "number") and floor(t1 - t0 + 0.5) or 0
+  local ms = floor(debugprofilestop() - t0 + 0.5)
   if payload then
     local list = payload.t == "records" and payload.records or payload.changes
     local noun = payload.t == "records" and plural(#list, "record", "records") or plural(#list, "change", "changes")

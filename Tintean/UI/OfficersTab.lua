@@ -1,35 +1,24 @@
--- Plan an event, drawn from UI.Officers (the model): a sheet laid over the Events panel (so Back lands on the list) with a
--- canvas of its own and the Events tab's drawing helpers. Offered only to officer ranks: a button after the list, and a
--- click on an empty day of the month. Creating goes through Edit.createEvent like any edit. Sheet: docs/mockups/addon/Officer.html
--- and docs/mockups/addon-look/Others.html (the chosen place's painting beside Where).
+-- The officers' side of the Events tab: who may plan and change events, in which circle, what the list offers them
+-- (Plan an event on the Coming up line, and a click on an empty day of the month), and what they may do on an event's
+-- page (UI/EventPage.lua draws it): Edit event, Cancel event, Reopen and Undo. Offered only to officer ranks. The form
+-- itself is UI/EventForm.lua. Sheets: docs/mockups/addon/Officer.html, EventsList.html and rebuild/EventPage.html.
 local _, ns = ...
 ns = ns or {}
 
 local UI = ns.UI
 local Frame, O, ET, E = UI.Frame, UI.Officers, UI.EventsTab, UI.Events
-local C = UI.COLORS
-local try, call, color = function(...) return ns.try(...) end, Frame.call, Frame.color
-local K = ET.kit
 
 local T = {}
 UI.OfficersTab = T
 
-local X, W = 16, 606
-local cv = { pools = {} }
-local P = { form = nil, places = {}, error = nil, undo = {}, told = {}, ask = nil } -- ask: { id = } the event whose Cancel question is showing -- undo: events I cancelled while the window has been open
-local boxes = {}
-
-local function now()
-  local ok, t = try(time)
-  return ok and type(t) == "number" and t or 0
-end
+-- ask: { key = } the page whose Cancel question is showing. undo: events I cancelled while the window has been open.
+local P = { undo = {}, told = {}, ask = nil }
 
 -- One plain boolean from the game, or nil (missing, erroring, secret or not a boolean).
 local function plainBool(fn)
-  local ok, v = try(fn)
+  local ok, v = ns.call("officer", fn)
   if not ok or type(v) ~= "boolean" then return nil end
-  local okS, secret = try(issecretvalue, v)
-  if okS and secret == true then return nil end
+  if type(issecretvalue) == "function" and issecretvalue(v) == true then return nil end
   return v
 end
 
@@ -43,336 +32,179 @@ function T.gameSays()
   return plainBool(info.IsGuildOfficer) -- true, false or nil
 end
 
--- Am I an officer: the game's answer, else the held records' (my rank, the guild's officer ranks). Never an error.
+-- Am I an officer: the game's answer, else the held records' (my rank, the guild's officer ranks).
 -- No roster record is needed for the game's answer; making an edit still needs one, and says so when it is missing.
 function T.can(env)
   local g = env and env.guild
   if type(g) ~= "table" then return false end
-  local ok, me, name = try(ns.Edit.me, g)
-  if not ok then me, name = nil, nil end
-  local okR, rank = try(ns.Checks.gameRank, name)
-  local ok2, can = try(O.canPlan, g, okR and rank or nil, me, T.gameSays())
-  return ok2 and can == true
+  local me, name = ns.Edit.me(g)
+  return O.canPlan(g, ns.Checks.gameRank(name), me, T.gameSays()) == true
 end
 
--- /tintean check: the same lookups as T.can, said in one line.
-function T.checkLine()
-  local g = ns.Sync and ns.Sync.guild and select(2, try(ns.Sync.guild))
-  if type(g) ~= "table" then return nil end
-  local _, me, name = try(ns.Edit.me, g)
-  local okR, rank = try(ns.Checks.gameRank, name)
-  local ok, line = try(O.officerLine, g, okR and rank or nil, me, T.gameSays())
-  return ok and line or nil
+-- Am I an officer of circle `c` (so may plan and change its events, and write its bulletins): in the guild's it is
+-- T.can; in a group's, its roster says (O.officerOfGroup).
+local function officerIn(env, c)
+  if c.kind == "guild" then return T.can(env) end
+  return O.officerOfGroup(c) == true
+end
+
+-- The circles on screen I am an officer of, the guild's first.
+function T.officerCircles(env)
+  local out = {}
+  for _, c in ipairs(UI.circles(env)) do
+    if officerIn(env, c) then out[#out + 1] = c end
+  end
+  return out
+end
+
+local function mayPlan(env) return #T.officerCircles(env) > 0 end
+
+-- The circle `slug` (nil: the guild's) when I am an officer of it; else nil.
+function T.officerCircle(env, slug)
+  local c = ns.Sync.find(slug, UI.circles(env))
+  return c and officerIn(env, c) and c or nil
+end
+
+-- The circle `slug` (nil: the guild's) when I may change its event `id` there, and the event; else nil. A group's event
+-- shown in the guild is read-only.
+function T.canChange(env, id, slug)
+  local c = T.officerCircle(env, slug)
+  local ev = c and ns.Store.current(c.g, "event", id)
+  if not ev or ev.deleted or ns.Sync.shared(c, ev.body) then return nil end
+  return c, ev
+end
+
+-- /tintean check: the same lookups as officerIn, a line for each circle on screen, the guild's first.
+function T.checkLines()
+  local out = {}
+  for _, c in ipairs(ns.Sync.live()) do
+    if c.kind == "guild" then
+      local me, name = ns.Edit.me(c.g)
+      out[#out + 1] = O.officerLine(c.g, ns.Checks.gameRank(name), me, T.gameSays())
+    else
+      out[#out + 1] = O.groupOfficerLine(c, ns.Inbox.groupName(c.slug, c.g))
+    end
+  end
+  return out
 end
 
 local baseCheck = ns.check
 function ns.check()
-  if baseCheck then ns.try(baseCheck) end
-  local line = T.checkLine()
-  if line then ns.out(ns.tag .. " " .. line) end
+  if baseCheck then baseCheck() end
+  for _, line in ipairs(T.checkLines()) do ns.out(ns.tag .. " " .. line) end
 end
 
-local render
+---------------------------------------------------------------------------------------------- the circle a form is for
 
----------------------------------------------------------------------------------------------- the boxes
-
-local ORDER = { "title", "time", "tank", "healer", "dps", "notes" }
-
-local function box(key, max)
-  if boxes[key] then return boxes[key] end
-  local ok, eb = try(CreateFrame, "EditBox", nil, cv.child)
-  if not ok or type(eb) ~= "table" then return nil end
-  local _, locale = try(GetLocale)
-  local path = UI.ownFont("body", locale)
-  if not (path and select(2, call(eb, "SetFont", path, 13, ""))) then call(eb, "SetFont", STANDARD_TEXT_FONT, 13, "") end
-  call(eb, "SetAutoFocus", false)
-  call(eb, "SetMaxLetters", max)
-  call(eb, "SetTextInsets", 8, 8, 0, 0)
-  call(eb, "SetTextColor", color(C.ink))
-  call(Frame.fill(eb, C.lineStrong, "BACKGROUND"), "SetAllPoints")
-  local inner = Frame.fill(eb, C.ground, "BACKGROUND")
-  call(inner, "SetPoint", "TOPLEFT", 1, -1)
-  call(inner, "SetPoint", "BOTTOMRIGHT", -1, 1)
-  call(inner, "SetDrawLayer", "BACKGROUND", 1)
-  local function done(self) call(self, "ClearFocus") end
-  call(eb, "SetScript", "OnEscapePressed", done)
-  call(eb, "SetScript", "OnEnterPressed", done)
-  boxes[key] = eb
-  return eb
+-- Which circle `c` really is. The guild's has no slug of its own, so it is named by the guild's, and a form made in one
+-- guild is never taken for another's.
+local function circleKey(c)
+  if c.kind == "group" then return "group " .. c.slug end
+  return "guild " .. tostring(ns.Sync.slug())
 end
 
-local function put(key, x, y, w, max, value)
-  local eb = box(key, max)
-  if not eb then return end
-  call(eb, "ClearAllPoints")
-  call(eb, "SetPoint", "TOPLEFT", cv.child, "TOPLEFT", x, -y)
-  call(eb, "SetSize", w, 28)
-  if cv.reset then call(eb, "SetText", value or "") end
-  call(eb, "Show")
-end
-
-local function text(key)
-  local _, s = call(boxes[key], "GetText")
-  return type(s) == "string" and s or ""
-end
-
--- What is typed goes into the form before anything else is done with it.
-local function sync()
-  local f = P.form
-  if not f or not cv.child then return end
-  if boxes.title then
-    f.title, f.time, f.notes = text("title"), text("time"), text("notes")
-    f.want = { text("tank"), text("healer"), text("dps") }
+-- The circle among `circles` that `key` names, or nil.
+function T.circleOf(key, circles)
+  for _, c in ipairs(circles) do
+    if circleKey(c) == key then return c end
   end
+  return nil
 end
 
-local function hideBoxes()
-  for _, k in ipairs(ORDER) do
-    call(boxes[k], "ClearFocus")
-    call(boxes[k], "Hide")
+-- Puts `form` in circle `c`: `circle` is what an edit is sent to, `to` which circle that was.
+function T.address(form, c) form.circle, form.to = c.slug, circleKey(c) end
+
+-- A new event or bulletin left half made for a circle I can no longer post to is dropped: never moved to another.
+function T.dropStray(drafts, circles)
+  local d = drafts.new
+  if d and not T.circleOf(d.form.to, circles) then drafts.new = nil end
+end
+
+-- Where `drafts` keeps the form for `id` in circle `c` (nil id: the new one).
+function T.draftKey(c, id) return id and (circleKey(c) .. " " .. id) or "new" end
+
+-- *For*'s chips, { { key, name } }, one a circle: the key is its slug, false for the guild's.
+function T.circleChoices(env, circles)
+  local out = {}
+  for i, c in ipairs(circles) do
+    out[i] = { c.slug or false, E.bound(c.kind == "group" and (c.g.name or c.slug) or env.guildName, 40) or "" }
   end
+  return out
 end
 
----------------------------------------------------------------------------------------------- actions
+---------------------------------------------------------------------------------------------- cancel and reopen
 
-local function close()
-  sync()
-  hideBoxes()
-  P.form, P.error = nil, nil
-  call(cv.scroll, "Hide")
-  ET.render()
-end
-
-local function create(env)
-  sync()
-  local f = P.form
-  local problem = O.check(f, env)
-  if problem then P.error = problem; render(); return end
-  local ok, status
-  if f.editing then
-    ok, status = try(ns.Edit.editEvent, f.editing, O.fields(f, env, P.places))
-  else
-    ok, status = try(ns.Edit.createEvent, O.fields(f, env, P.places))
-  end
-  local why = O.outcome(ok, status)
-  if why then P.error = why; render(); return end -- a refused edit is not stored: what was held stays
-  if not f.editing then UI.statusNote = { text = E.TEXT.sent, untilAt = now() + 30 } end
-  close()
-  Frame.refresh(true)
-end
-
--- Edit event: the same sheet, filled from what is held.
-function T.edit(id)
-  local env = Frame.env()
-  if not cv.child or not T.can(env) then return end
-  local ev = ns.Store.current(env.guild, "event", id)
-  if not ev or ev.deleted then return end
-  if type(ev.body) == "table" and ev.body.group ~= nil and ev.body.group ~= ns.Json.null then return end -- a group's event is read-only here
-  P.places = O.placesFor(env.guild, ev)
-  P.form, P.error = O.fromEvent(env, ev, P.places), nil
-  P.told[id] = nil
-  cv.reset = true
-  call(cv.scroll, "SetVerticalScroll", 0)
-  call(cv.scroll, "Show")
-  render()
-end
+-- The words kept for a refused change to the event known by `key` go.
+function T.forget(key) P.told[key] = nil end
 
 -- Cancel event (after a confirm), Reopen and Undo: one edit each; a refusal is told in plain words and nothing changes.
-local function change(id, fn, cancelled)
-  local g = Frame.env().guild
-  if type(g) ~= "table" then return end
-  local ev = ns.Store.current(g, "event", id)
-  if type(ev) == "table" and type(ev.body) == "table" and ev.body.group ~= nil and ev.body.group ~= ns.Json.null then return end -- a group's event is read-only here
-  local ok, status = try(fn, id)
-  local why = O.outcome(ok, status)
-  P.told[id] = why
-  if not why then P.undo[id] = cancelled or nil end
+local function change(id, fn, cancelled, slug)
+  if not T.canChange(Frame.env(), id, slug) then return end
+  local status = fn(id, slug)
+  local why, key = O.refusal(status), ns.Sync.ref(id, slug)
+  P.told[key] = why
+  if not why then P.undo[key] = cancelled and status or nil end -- how the cancel went: "sent" or "kept"
   Frame.refresh(true)
   ET.draw()
 end
 
 T.change = change
 
--- Opens the sheet for the day holding `stamp` (nil: tomorrow). Nothing happens unless I am an officer.
-function T.open(stamp)
-  local env = Frame.env()
-  if not cv.child or not T.can(env) then return end
-  P.form, P.error, P.places = O.new(env, stamp), nil, O.places(env.guild)
-  cv.reset = true
-  call(cv.scroll, "SetVerticalScroll", 0)
-  call(cv.scroll, "Show")
-  render()
-end
-
----------------------------------------------------------------------------------------------- drawing
-
-local function label(s, x, y) K.text(s, x, y, { size = 12, color = C.muted }) end
-
--- ‹ value › : two arrow buttons around text; returns nothing.
-local function stepper(x, y, w, value, fn)
-  K.button(x, y, 24, 28, "", function() sync(); fn(-1); render() end, {})
-  K.chevron(x + 9, y + 14, -1, C.moss)
-  K.button(x + w - 24, y, 24, 28, "", function() sync(); fn(1); render() end, {})
-  K.chevron(x + w - 9, y + 14, 1, C.moss)
-  K.text(value, x + w / 2, y + 6, { size = 13, color = C.title, center = true, width = w - 56 })
-end
-
-local function chips(x, y, list, chosen, pick)
-  for _, c in ipairs(list) do
-    local w = #c[2] * 6.4 + 22
-    if x + w > X + W - 14 then x, y = X + 14, y + 32 end
-    local on = chosen == c[1]
-    K.button(x, y, w, 26, c[2], function() sync(); pick(c[1]); render() end,
-      { bg = on and C.sea or C.ground, edge = on and C.sea or C.lineStrong, ink = C.title, size = 11, chosen = on })
-    x = x + w + 6
-  end
-  return y + 34
-end
-
-local function draw(env)
-  local f = P.form
-  local y = 8
-  K.button(X, y, 76, 22, E.TEXT.back, close, { size = 13, align = "left" })
-  K.chevron(X + 4, y + 11, -1, C.moss)
-  y = K.heading(f.editing and O.TEXT.edit or O.TEXT.heading, nil, y + 30)
-  local top, x0, w = y, X + 14, W - 28
-  y = y + 12
-  label(O.TEXT.title, x0, y); put("title", x0, y + 18, w, 80, f.title); y = y + 56
-  label(O.TEXT.what, x0, y)
-  y = chips(x0, y + 18, O.ACTIVITIES, f.activity, function(k) f.activity = k end) + 8
-  label(O.TEXT.where, x0, y)
-  local p = P.places[f.place]
-  stepper(x0 + 46, y + 18, 280, p and p.name or O.TEXT.none, function(d)
-    f.place = (f.place + d) % (#P.places + 1)
-  end)
-  K.placePic(p and p.slug, x0, y + 20, 24)
-  y = y + 56
-  local cw = (w - 24) / 3
-  label(O.TEXT.day, x0, y)
-  stepper(x0, y + 18, cw, O.dayLabel(env.date, f.stamp), function(d) O.shiftDay(f, env, d) end)
-  label(O.TEXT.starts, x0 + cw + 12, y); put("time", x0 + cw + 12, y + 18, cw, 5, f.time)
-  label(O.TEXT.how, x0 + 2 * (cw + 12), y)
-  stepper(x0 + 2 * (cw + 12), y + 18, cw, O.lengthLabel(f.minutes), function(d) O.stepLength(f, d) end)
-  y = y + 56
-  label(O.TEXT.size, x0, y)
-  y = chips(x0, y + 18, O.SIZES, f.size, function(k) f.size = k end) + 8
-  label(O.TEXT.wanted, x0, y)
-  for i, k in ipairs({ "tank", "healer", "dps" }) do
-    local bx = x0 + (i - 1) * 130
-    put(k, bx, y + 18, 44, 2, f.want[i])
-    K.text(O.TEXT.roles[i], bx + 52, y + 24, { size = 13, color = C.body })
-  end
-  y = y + 56
-  label(O.TEXT.plan, x0, y); put("notes", x0, y + 18, w, 2000, f.notes); y = y + 56
-  if P.error then y = y + K.text(P.error, x0, y, { size = 13, color = C.flame, width = w }) + 6 end
-  K.button(x0, y, 120, 30, f.editing and O.TEXT.save or O.TEXT.create, function() create(Frame.env()) end, { bg = C.sea, ink = C.title, size = 13 })
-  K.button(x0 + 128, y, 80, 30, O.TEXT.cancel, close, { bg = C.ground, edge = C.lineStrong, ink = C.body, size = 13 })
-  y = y + 42
-  K.panel(X, top, W, y - top)
-  y = y + 8
-  return y + K.text(O.TEXT.after, X, y, { size = 12, color = C.muted, width = W }) + 8
-end
-
-function render()
-  if not cv.child or not P.form then return end
-  local _, seen = call(cv.child, "IsVisible")
-  if seen == false then return end
-  ET.canvas(cv, function()
-    K.begin()
-    local y
-    local ok = try(function() y = draw(Frame.env()) end)
-    cv.reset = false
-    K.finish(ok and y or 8)
-  end)
-end
-
----------------------------------------------------------------------------------------------- the sheet
-
--- Built once the Events tab has its panel; hidden until asked for.
-function T.build()
-  local tab = Frame.tabs.events
-  if not tab or not tab.panel or cv.child then return end
-  local ok, sf = try(CreateFrame, "ScrollFrame", nil, tab.panel)
-  if not ok or type(sf) ~= "table" then return end
-  call(sf, "SetPoint", "TOPLEFT", tab.panel, "TOPLEFT", 0, -4)
-  call(sf, "SetPoint", "BOTTOMRIGHT", tab.panel, "BOTTOMRIGHT", 0, 0)
-  call(sf, "SetFrameLevel", 20)
-  local ok2, child = try(CreateFrame, "Frame", nil, sf)
-  if not ok2 or type(child) ~= "table" then return end
-  call(child, "SetSize", Frame.W - 2, 400)
-  local back = Frame.fill(sf, C.ground, "BACKGROUND") -- hides the list under the sheet
-  call(back, "SetAllPoints")
-  call(sf, "SetScrollChild", child)
-  call(sf, "EnableMouse", true)
-  call(sf, "EnableMouseWheel", true)
-  call(sf, "SetScript", "OnMouseWheel", function(self, delta)
-    local _, cur = call(self, "GetVerticalScroll")
-    local _, ch = call(child, "GetHeight")
-    local _, sh = call(self, "GetHeight")
-    local top = math.max((type(ch) == "number" and ch or 0) - (type(sh) == "number" and sh or 0), 0)
-    call(self, "SetVerticalScroll", math.min(math.max((type(cur) == "number" and cur or 0) - delta * 40, 0), top))
-  end)
-  call(sf, "Hide")
-  cv.scroll, cv.child = sf, child
-end
-
--- The Events tab's hooks: the button after the list or the empty line, and a click on an empty day.
-local function planButton(_, y, env)
-  P.ask = nil -- the list is showing, so no event page is: a Cancel question does not wait for a return
-  if not T.can(env) then return y end
-  K.button(X, y, 130, 28, O.TEXT.heading, function() T.open(nil) end, { bg = C.sea, ink = C.title, size = 13 })
-  return y + 40
-end
-ET.hooks.afterEmpty, ET.hooks.afterList, ET.hooks.planDay = planButton, planButton, function(stamp) T.open(stamp) end
-ET.hooks.canPlan, ET.hooks.built = T.can, T.build
-
--- An open event's page, after Post in guild chat: Edit event and Cancel event, for officers. `x`, `y` is where the next button goes.
-ET.hooks.openPage = function(p, x, y, env)
-  if not T.can(env) then return y end
-  K.button(x, y, 110, 28, O.TEXT.edit, function() T.edit(p.id) end, { bg = C.ground, edge = C.lineStrong, ink = C.body, size = 13 })
-  if P.ask and P.ask.id ~= p.id then P.ask = nil end -- a question belongs to the page it was asked on
-  if P.ask then
-    -- Cancel asks first: the question and its two buttons, drawn under Edit event; nothing is sent until the first.
-    y = y + 36
-    y = y + K.text(O.TEXT.cancelQ, X, y, { size = 13, color = C.body, width = W }) + 6
-    K.button(X, y, 120, 28, O.TEXT.cancelEvent, function() P.ask = nil; change(p.id, ns.Edit.cancelEvent, true) end,
-      { bg = C.ground, edge = C.flame, ink = C.flame, size = 13 })
-    K.button(X + 128, y, 100, 28, O.TEXT.keep, function() P.ask = nil; ET.draw() end,
-      { bg = C.ground, edge = C.lineStrong, ink = C.body, size = 13 })
-    return y + 32
-  end
-  K.button(x + 118, y, 120, 28, O.TEXT.cancelEvent, function() P.ask, P.told[p.id] = { id = p.id }, nil; ET.draw() end,
-    { bg = C.ground, edge = C.flame, ink = C.flame, size = 13 })
-  if P.told[p.id] then
-    return y + K.text(P.told[p.id], X, y + 36, { size = 13, color = C.flame, width = W }) + 4
-  end
-  return y
-end
+-- The list's hooks: Plan an event and a click on an empty day.
+ET.hooks.canPlan = mayPlan
+ET.hooks.plan = function() T.open(nil) end
+ET.hooks.planDay = function(stamp) T.open(stamp) end
+-- the list is showing, so no event page is: a Cancel question does not wait for a return
+ET.hooks.listShown = function() P.ask = nil end
 
 -- True when the event would have ended by now (no reopening then; the server decides in the end).
 function T.ended(p, env)
-  local b = ns.Store.current(env.guild, "event", p.id)
+  local c = ns.Sync.find(p.slug, UI.circles(env))
+  local b = c and ns.Store.current(c.g, "event", p.id)
   b = b and b.body
   if type(b) ~= "table" or type(b.starts) ~= "number" then return true end
-  return b.starts + (type(b.minutes) == "number" and b.minutes or 0) * 60 <= (env.now or now())
+  return b.starts + (type(b.minutes) == "number" and b.minutes or 0) * 60 <= (env.now or time())
 end
 
--- A cancelled event's page: Reopen event for an officer until it would have ended; Undo while the window has been open since I cancelled it; or the words if an Undo was refused.
-ET.hooks.cancelledPage = function(p, y, env)
-  P.ask = nil -- someone cancelled it meanwhile: no question left over
-  if not T.can(env) then return y end
-  if P.undo[p.id] then
-    local h = K.text(O.TEXT.cancelledNow, X, y + 6, { size = 13, color = C.body, width = W - 90 })
-    K.button(X + W - 80, y, 80, 28, O.TEXT.undo, function() change(p.id, ns.Edit.undoCancel, false) end,
-      { bg = C.sea, ink = C.title, size = 13 })
-    y = y + math.max(h + 6, 28) + 12
-  elseif not T.ended(p, env) then
-    K.button(X, y, 130, 28, O.TEXT.reopen, function() change(p.id, ns.Edit.reopenEvent, false) end,
-      { bg = C.sea, ink = C.title, size = 13 })
-    y = y + 40
+-- What an officer may do on an open event's page: Edit event, and Cancel event, which asks first (`asking`: the
+-- question and its two buttons are up, and nothing is sent until the second Cancel event).
+local function onOpen(p)
+  if P.ask and P.ask.key ~= p.key then P.ask = nil end -- a question belongs to the page it was asked on
+  return { asking = P.ask ~= nil,
+    edit = function() T.edit(p.id, p.slug) end,
+    ask = function()
+      P.ask, P.told[p.key] = { key = p.key }, nil
+      ET.draw()
+    end,
+    confirm = function()
+      P.ask = nil
+      change(p.id, ns.Edit.cancelEvent, true, p.slug)
+    end,
+    keep = function()
+      P.ask = nil
+      ET.draw()
+    end }
+end
+
+-- On a cancelled one: Undo while the window has been open since I cancelled it (`undone` says how the cancel went),
+-- else Reopen event until it would have ended.
+local function onCancelled(p, env)
+  if P.undo[p.key] then
+    return { undone = O.cancelledText(P.undo[p.key], p.ownGroup),
+      undo = function() change(p.id, ns.Edit.undoCancel, false, p.slug) end }
   end
-  if P.told[p.id] then y = y + K.text(P.told[p.id], X, y, { size = 13, color = C.flame, width = W }) + 12 end
-  return y
+  if T.ended(p, env) then return {} end
+  return { reopen = function() change(p.id, ns.Edit.reopenEvent, false, p.slug) end }
+end
+
+-- What I may do on page `p` as an officer, with `told`, the words for a change that wasn't taken; nil for nothing.
+ET.hooks.officer = function(p, env)
+  if p.state == "cancelled" then P.ask = nil end -- someone cancelled it meanwhile: no question left over
+  if (p.state ~= "open" and p.state ~= "cancelled") or not T.canChange(env, p.id, p.slug) then return nil end
+  local tools
+  if p.state == "open" then tools = onOpen(p) else tools = onCancelled(p, env) end
+  tools.told = P.told[p.key]
+  return tools
 end
 
 -- The window is closed: Undo is no longer offered, and old words go.

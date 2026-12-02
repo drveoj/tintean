@@ -3,6 +3,8 @@
 --   Inbox.read(inbox, addonLoaded, guildName, now, opts) -> result { state, slug, entry, payload, at, rev, crc, ... }
 --   Inbox.run(db, counters, inbox, addonLoaded, guildName, now, opts) -> result (the guild in `db` is replaced whole, or not at all)
 -- States: absent, damaged, newer, never (the stub), too_large, other_guild, old, fresh. old and fresh are applied.
+--   Inbox.runGroups(db, counters, inbox, addonLoaded, now, opts) -> { list = { result per entry with data }, damaged }, or nil
+-- when the file has no list of groups (db.groups, by the same reader and applier as the guild's).
 -- Store.prune runs here, once the whole payload is in, and nowhere in the middle of a read.
 local _, ns = ...
 ns = ns or {}
@@ -15,7 +17,8 @@ local null = Json.null
 local floor = math.floor
 
 Inbox.FORMAT = 1
-Inbox.MAX_ENTRIES = 4         -- guilds in the file; further ones are not looked at
+Inbox.MAX_ENTRIES = 4         -- guilds in the file, and groups with data; further ones are not looked at
+Inbox.MAX_LISTED = 64         -- the longest list that is read: the groups' also names those with no data
 Inbox.MAX_RECORDS = 10000     -- records read from one payload (a payload is at most 1 MiB of JSON)
 Inbox.MAX_WORDS = 50
 Inbox.MAX_ACKS = 50
@@ -30,6 +33,7 @@ local function bump(counters, name, n)
 end
 
 local function isInt(x) return type(x) == "number" and x == floor(x) and x >= 0 and x <= MAX_SAFE end
+Inbox.isInt = isInt
 local function isObj(v) return type(v) == "table" and v ~= null and Json.isObject(v) end
 local function isList(v) return type(v) == "table" and v ~= null and Json.isArray(v) end
 
@@ -53,9 +57,16 @@ local function sequence(t, max)
   return n
 end
 
-local function entryOk(e)
-  return type(e) == "table" and type(e.slug) == "string" and #e.slug >= 1 and #e.slug <= 64
-    and e.slug:find("^[a-z0-9%-]+$") ~= nil and isInt(e.key) and e.key <= 4294967295 and type(e.data) == "string"
+local function slugOk(s) return type(s) == "string" and #s >= 1 and #s <= 64 and s:find("^[a-z0-9%-]+$") ~= nil end
+Inbox.slugOk = slugOk
+
+-- A group's entry; a guild's also carries its `key`.
+local function entryOk(e) return type(e) == "table" and slugOk(e.slug) and type(e.data) == "string" end
+local function guildEntryOk(e) return entryOk(e) and isInt(e.key) and e.key <= 4294967295 end
+-- A group's entry with no data: still the person's group, with nothing to apply but the guild it is in (`guild`, absent
+-- when it is in none).
+local function namedOnly(e)
+  return type(e) == "table" and e.data == nil and slugOk(e.slug) and (e.guild == nil or slugOk(e.guild))
 end
 
 local function done(state, extra)
@@ -72,40 +83,39 @@ local function ageState(at, now, peerNewer)
   return "fresh"
 end
 
--- `known(slug, at, crc, len)` may answer true when this very file was applied already (idempotence): the payload is
--- not decoded again. Names and numbers in the payload must agree with the file around it, or the whole entry is damaged.
-function Inbox.read(inbox, addonLoaded, guildName, now, opts, known)
-  opts = opts or {}
-  if inbox == nil then
-    return done(addonLoaded and "damaged" or "absent")
-  end
-  if type(inbox) ~= "table" then return done("damaged") end
-  if not isInt(inbox.v) then return done("damaged") end
-  if inbox.v > Inbox.FORMAT then return done("newer") end
-  if not isInt(inbox.at) then return done("damaged") end
-  if inbox.at == 0 then return done("never") end
-  if inbox.at > now + Inbox.SLACK then return done("damaged") end
-  local n = sequence(inbox.guilds, 64)
-  if not n then return done("damaged") end
+-- What is wrong with the file as a whole: a state, or nil and the length of its list of guilds.
+local function fileState(inbox, addonLoaded, now)
+  if inbox == nil then return addonLoaded and "damaged" or "absent" end
+  if type(inbox) ~= "table" then return "damaged" end
+  if not isInt(inbox.v) then return "damaged" end
+  if inbox.v > Inbox.FORMAT then return "newer" end
+  if not isInt(inbox.at) then return "damaged" end
+  if inbox.at == 0 then return "never" end
+  if inbox.at > now + Inbox.SLACK then return "damaged" end
+  local n = sequence(inbox.guilds, Inbox.MAX_LISTED)
+  if not n then return "damaged" end
+  return nil, n
+end
 
-  local want = Inbox.key(guildName)
-  local entry
-  for i = 1, math.min(n, Inbox.MAX_ENTRIES) do
-    local e = inbox.guilds[i]
-    if type(e) == "table" and e.key == want then
-      if not entryOk(e) then return done("damaged") end
-      entry = e
-      break
-    end
+-- Whether any record claims a rev above the payload's own: no server's snapshot does.
+local function aboveRev(payload)
+  for i = 1, math.min(#payload.records, Inbox.MAX_RECORDS) do
+    local r = payload.records[i]
+    if type(r) == "table" and type(r.rev) == "number" and r.rev > payload.rev then return true end
   end
-  if not entry then return done("other_guild", { at = inbox.at }) end
+  return false
+end
+Inbox.aboveRev = aboveRev -- a pasted copy is held to the same
 
-  local state = ageState(inbox.at, now, opts.peerNewer)
-  local base = { slug = entry.slug, at = inbox.at, key = entry.key, len = #entry.data }
+-- One entry's data, decoded and checked against the file around it. `base` is the result so far (slug, at);
+-- `ours(payload)` says whether the payload is the one the entry names.
+local function readEntry(entry, base, now, opts, known, ours)
+  local state = ageState(base.at, now, opts.peerNewer)
+  base.len = #entry.data
   -- The cap is on the characters after the prefix: say too_large before any work on them.
   if #entry.data > Pack.MAX_CHARS + #Pack.PREFIX then return done("too_large", base) end
   base.crc = Crc32.hex(entry.data)
-  if known and known(entry.slug, inbox.at, base.crc, base.len) then
+  if known and known(entry.slug, base.at, base.crc, base.len) then
     base.skipped, base.state = true, state
     return base
   end
@@ -113,28 +123,71 @@ function Inbox.read(inbox, addonLoaded, guildName, now, opts, known)
   if not payload then
     return done(code == "newer" and "newer" or (code == "too_large" and "too_large" or "damaged"), base)
   end
-  if payload.t ~= "inbox" or payload.guild ~= entry.slug then return done("damaged", base) end
+  if payload.t ~= "inbox" or not ours(payload) then return done("damaged", base) end
   if not isInt(payload.rev) or not isInt(payload.floor) or not isInt(payload.at) then return done("damaged", base) end
-  -- The payload's own guild name must hash to the key it was found under, and its numbers must be possible.
-  if type(payload.name) ~= "string" or Inbox.key(payload.name) ~= want then return done("damaged", base) end
-  if payload.floor > payload.rev or payload.at > inbox.at + Inbox.SLACK then return done("damaged", base) end
+  if payload.floor > payload.rev or payload.at > base.at + Inbox.SLACK then return done("damaged", base) end
   if payload.person ~= nil and not (type(payload.person) == "string" and #payload.person <= 32
       and payload.person:find("^[A-Za-z0-9_%-]+$")) then
     return done("damaged", base)
   end
   if payload.leftOut ~= nil and not isList(payload.leftOut) then return done("damaged", base) end
   if payload.epoch ~= nil and not (isInt(payload.epoch) and payload.epoch >= 0) then return done("damaged", base) end
-  for i = 1, math.min(#payload.records, Inbox.MAX_RECORDS) do
-    local r = payload.records[i]
-    if type(r) == "table" and type(r.rev) == "number" and r.rev > payload.rev then return done("damaged", base) end
-  end
+  if aboveRev(payload) then return done("damaged", base) end
   base.state, base.payload, base.rev = state, payload, payload.rev
   return base
 end
 
+-- `known(slug, at, crc, len)` may answer true when this very file was applied already (idempotence): the payload is
+-- not decoded again. Names and numbers in the payload must agree with the file around it, or the whole entry is damaged.
+function Inbox.read(inbox, addonLoaded, guildName, now, opts, known)
+  local bad, n = fileState(inbox, addonLoaded, now)
+  if bad then return done(bad) end
+
+  local want = Inbox.key(guildName)
+  local entry
+  for i = 1, math.min(n, Inbox.MAX_ENTRIES) do
+    local e = inbox.guilds[i]
+    if type(e) == "table" and e.key == want then
+      if not guildEntryOk(e) then return done("damaged") end
+      entry = e
+      break
+    end
+  end
+  if not entry then return done("other_guild", { at = inbox.at }) end
+
+  local base = { slug = entry.slug, at = inbox.at, key = entry.key }
+  return readEntry(entry, base, now, opts or {}, known, function(p)
+    -- The payload's own guild name must hash to the key it was found under.
+    return p.guild == entry.slug and type(p.name) == "string" and Inbox.key(p.name) == want
+  end)
+end
+
+-- The channel's name and password (decisions.md 29 Nov, section 8): the name starts "tn", and both are lower-case letters
+-- and digits, so neither can be anything else when the addon comes to join.
+local function channelWord(s) return type(s) == "string" and #s <= 31 and s:find("^[a-z0-9]+$") ~= nil end
+
+local function channelOk(c)
+  return isObj(c) and channelWord(c.name) and c.name:sub(1, 2) == "tn" and channelWord(c.password)
+end
+
+-- A group payload's own fields (formats/game.md section 12, Groups): it names itself in `group`; `guild` is the guild it
+-- is in, or null.
+local function groupOurs(p, slug)
+  return p.group == slug and (p.guild == null or slugOk(p.guild))
+    and type(p.name) == "string" and #p.name >= 1 and #p.name <= 200
+    and type(p.mode) == "string" and #p.mode <= 16 and p.mode:find("^[a-z]+$") ~= nil
+    and channelOk(p.channel)
+end
+Inbox.groupOurs = groupOurs -- a pasted group's snapshot says the same of itself
+
+local function readGroup(entry, at, now, opts, known)
+  local base = { slug = entry.slug, at = at, group = true }
+  return readEntry(entry, base, now, opts, known, function(p) return groupOurs(p, entry.slug) end)
+end
+
 local HEX = "[0-9a-f]"
 local SEEN_BY_PERSON = "^(" .. HEX:rep(8) .. "%-" .. HEX:rep(4) .. "%-" .. HEX:rep(4) .. "%-" .. HEX:rep(4) .. "%-" .. HEX:rep(12)
-  .. "):p:(" .. ("[A-Za-z0-9]"):rep(12) .. ")$"
+  .. "):p:(" .. ("[A-Za-z0-9_%-]"):rep(12) .. ")$" -- the server's handle is base64url
 local SIGNUP_BY_CHARACTER = "^(" .. HEX:rep(8) .. "%-" .. HEX:rep(4) .. "%-" .. HEX:rep(4) .. "%-" .. HEX:rep(4) .. "%-" .. HEX:rep(12)
   .. "):c:(" .. HEX:rep(8) .. "%-" .. HEX:rep(4) .. "%-" .. HEX:rep(4) .. "%-" .. HEX:rep(4) .. "%-" .. HEX:rep(12) .. ")$"
 
@@ -371,8 +424,8 @@ function Inbox.applyMine(guild, payload, counters, paste, now)
   guild.mine = m
   local raw, meRec = payload.mine, nil
   if isObj(raw) and ns.Edit then
-    local ok, me = pcall(ns.Edit.me, guild)
-    local b = ok and me and me.body
+    local me = ns.Edit.me(guild)
+    local b = me and me.body
     -- An unknown character name at read time (no roster record yet) leaves `me` nil: `mine` is empty until the next inbox or paste.
     -- A paste has no person to compare; if the guild already holds one, a paste that names another is not ours.
     local pasteOk = paste and (payload.person == nil or payload.person == null or guild.person == nil or payload.person == guild.person)
@@ -460,11 +513,63 @@ local function noticeFor(guild, p, tell, now, recs, web)
   else
     n = { kind = "changed", cid = p.cid, id = p.id, web = web or nil }
   end
+  -- What was edited, and an event's or bulletin's title: mine as I wrote it, else (a take-down) the version held. A
+  -- refused new one may leave no record to read it from.
+  local function titleIn(r)
+    local b = r and r.body
+    return type(b) == "table" and type(b.title) == "string" and b.title or nil
+  end
+  n.what = p.kind
+  if p.kind == "event" or p.kind == "bulletin" then
+    n.title = titleIn(p) or titleIn(recs[Store.slot(p.kind, p.id)])
+  end
   n.at = now
   guild.notices[p.cid] = n
 end
 
 Inbox.noticeFor = noticeFor -- Sync tells a person their edit lost to a guildmate's record, as an inbox does
+
+-- What the website's data says to a pending edit it beats. In a group only the website changes the person's own sign-up
+-- (no peer's version settles one made here), so one that loses with no refusal was changed on tintean.net, as for a
+-- group's sign-up in `mine`.
+function Inbox.losing(store, group, now)
+  return function(p, tell) noticeFor(store, p, tell, now, nil, group and p.kind == "signup" and tell == nil) end
+end
+
+-- Rule 4, for an inbox and a paste: pending edits are kept, then set against what is held by the key (a kept peer version
+-- can beat one; in a group, a peer's never settles a sign-up or seen mark made here). `lost` is told of each that goes.
+function Inbox.settleOutranked(store, group, now, lost)
+  for slot, p in pairs(store.pending) do
+    local r = store.records[slot]
+    local peers = r and group and r.src == "peer" and Store.madeHere(p)
+    if r and not peers and Order.compare(Order.pendingKey(p), Order.serverKey(r)) <= 0 then
+      store.pending[slot] = nil
+      store.settled[p.cid] = now
+      lost(p)
+    end
+  end
+end
+
+-- Removes the held version at `slot` as one the server never made. Of a kind the snapshot leaves out (`left`), nothing
+-- says what I should hold instead, so that kind's cursor goes back to the start; for the others the snapshot sets it.
+function Inbox.dropForged(store, slot, left)
+  local kind = store.records[slot].kind
+  store.records[slot] = nil
+  if left[kind] and store.cursor[kind] then store.cursor[kind] = 0 end
+end
+
+-- What a group's payload says of the group itself.
+function Inbox.groupFields(store, payload)
+  store.name = payload.name
+  store.guild = payload.guild ~= null and payload.guild or nil
+  store.mode = payload.mode
+  store.channel = { name = payload.channel.name, password = payload.channel.password }
+  store.notices = store.notices or {}
+end
+
+-- When the app's file or a paste last said what a held group is: a file older than this changes nothing of that.
+local function touched(g) return math.max(g.inbox and g.inbox.at or 0, g.pasted or 0) end
+Inbox.touched = touched
 
 local function recompute(guild)
   for _, k in ipairs(Store.KINDS) do guild.top[k] = 0 end
@@ -474,7 +579,7 @@ local function recompute(guild)
 end
 
 -- Game.md section 7, "The inbox against peers". `res` gets counts.
-local function applyPayload(guild, payload, entry, meta, now, counters)
+local function applyPayload(guild, payload, meta, now, counters)
   local fetch, top = payload.at, payload.rev
   local left = {}
   for _, k in ipairs(isList(payload.leftOut) and payload.leftOut or {}) do
@@ -493,6 +598,7 @@ local function applyPayload(guild, payload, entry, meta, now, counters)
   end
   guild.words = cleanWords(payload.words, counters)
   guild.ahead = cleanAhead(payload.ahead, counters)
+  local lost = Inbox.losing(guild, meta.group, now)
 
   local accepted, inInbox = {}, {}
   local list = payload.records
@@ -520,19 +626,18 @@ local function applyPayload(guild, payload, entry, meta, now, counters)
     end
   end
 
-  -- Rules 2 and 3: what the inbox does not have, at or below its rev, goes; a peer's version above it that was
-  -- received before the snapshot began cannot be the server's.
+  -- Rules 2 and 3: what the inbox does not have, at or below its rev, goes; a peer's or a pasted version above it that
+  -- was received before the snapshot began cannot be the server's. A pasted one goes even of a kind left out.
   for slot, held in pairs(guild.records) do
-    if not left[held.kind] then
-      if held.rev > top then
-        if held.src == "peer" and (held.got or 0) < fetch - Inbox.SLACK then
-          guild.records[slot] = nil
-          bump(counters, "forged")
-        end
-      elseif not inInbox[slot] then
-        guild.records[slot] = nil
-        bump(counters, "dropped_window")
+    if held.rev > top then
+      if (held.src == "paste" or (held.src == "peer" and not left[held.kind]))
+          and (held.got or 0) < fetch - Inbox.SLACK then
+        Inbox.dropForged(guild, slot, left)
+        bump(counters, "forged")
       end
+    elseif not left[held.kind] and not inInbox[slot] then
+      guild.records[slot] = nil
+      bump(counters, "dropped_window")
     end
   end
 
@@ -548,7 +653,7 @@ local function applyPayload(guild, payload, entry, meta, now, counters)
         guild.records[slot] = nil
       end
       local res = Store.applyServer(guild, rec, now, counters, "inbox")
-      for _, p in ipairs(res.dropped) do noticeFor(guild, p, res.tell, now) end
+      for _, p in ipairs(res.dropped) do lost(p, res.tell) end
     end
   end
 
@@ -558,25 +663,22 @@ local function applyPayload(guild, payload, entry, meta, now, counters)
     Store.settleTaken(guild, now)
   end
 
-  -- Rule 4: pending edits are kept, then set against what is held by the key (a kept peer version can beat one).
-  for slot, p in pairs(guild.pending) do
-    local r = guild.records[slot]
-    if r and Order.compare(Order.pendingKey(p), Order.serverKey(r)) <= 0 then
-      guild.pending[slot] = nil
-      guild.settled[p.cid] = now
-      noticeFor(guild, p, nil, now)
-    end
-  end
+  Inbox.settleOutranked(guild, meta.group, now, lost)
 
   -- Rule 5.
   for _, k in ipairs(Store.KINDS) do
     if not left[k] then guild.cursor[k] = top end
     guild.floor[k] = payload.floor
   end
-  guild.key, guild.lastOn, guild.person = entry.key, now, payload.person
-  Inbox.applyMine(guild, payload, counters, false, now)
+  guild.key, guild.lastOn, guild.person = meta.key, now, payload.person
+  if meta.group then -- no `mine`: a group's own sign-ups are in its records
+    -- A file older than a pasted copy changes nothing of the group's name, guild or channel.
+    if meta.at >= (guild.pasted or 0) then Inbox.groupFields(guild, payload) end
+  else
+    Inbox.applyMine(guild, payload, counters, false, now)
+  end
   guild.src = "inbox" -- the file now supplies this guild's data; a paste before it no longer describes it
-  if type(payload.name) == "string" and #payload.name <= 200 then guild.name = payload.name end
+  if not meta.group and type(payload.name) == "string" and #payload.name <= 200 then guild.name = payload.name end
   guild.inbox = { at = meta.at, rev = top, crc = meta.crc, len = meta.len }
   -- The payload is whole: now, and only now, the window rule and the caps.
   Store.prune(guild, now, counters)
@@ -587,30 +689,40 @@ end
 -- has kept. A damaged field is ignored; it never fails the read. Also used for the website's snapshot (a paste).
 function Inbox.ackMoments(db, acks, counters)
   local M = ns.Moments and ns.Moments.Store
-  if not M or type(acks) ~= "table" or acks == null then return 0 end
-  local list = {}
-  for i = 1, math.min(#acks, Inbox.MAX_ACKS) do list[i] = acks[i] end
-  local ok, n = pcall(M.ack, db, list, counters)
-  return ok and n or 0
+  if not M then return 0 end
+  return M.ack(db, Inbox.firstAcks(acks), counters)
 end
 
--- db.guilds[slug] is replaced by a fully applied copy, or left alone when the file was applied before, is older than
--- the one applied, is for a different guild key than the one held, or is not fresh.
-function Inbox.run(db, counters, inbox, addonLoaded, guildName, now, opts)
-  -- Held and not cleared since: Clear zeroes the cursors, and then any file may refill the guild.
-  local function applied(g)
-    return g ~= nil and type(g.inbox) == "table" and type(g.inbox.rev) == "number"
-      and (g.cursor and g.cursor.event or 0) >= g.inbox.rev
-  end
-  local function known(slug, at, crc, len)
-    local g = db.guilds[slug]
+-- The acks that are read: the first 50 of a list, or nil for anything else.
+function Inbox.firstAcks(acks)
+  if type(acks) ~= "table" or acks == null then return nil end
+  local list = {}
+  for i = 1, math.min(#acks, Inbox.MAX_ACKS) do list[i] = acks[i] end
+  return list
+end
+
+-- Held and not cleared since: Clear zeroes the cursors, and then any file may refill the store.
+local function applied(g)
+  return g ~= nil and type(g.inbox) == "table" and type(g.inbox.rev) == "number"
+    and (g.cursor and g.cursor.event or 0) >= g.inbox.rev
+end
+
+-- Inbox.read's `known` over `map` (db.guilds or db.groups).
+local function knownIn(map)
+  return function(slug, at, crc, len)
+    local g = map[slug]
     return applied(g) and g.inbox.at == at and g.inbox.crc == crc and g.inbox.len == len
   end
-  local res = Inbox.read(inbox, addonLoaded, guildName, now, opts, known)
-  local held = res.slug and db.guilds[res.slug]
-  if held and held.key ~= nil and res.key ~= nil and held.key ~= res.key then
-    res.state, res.payload = "damaged", nil
-    return res
+end
+
+-- map[res.slug] is replaced by a fully applied copy, or left alone when the file was applied before, is older than
+-- the one applied, or is not fresh. A new store is made under `name`.
+local function applyRead(db, map, counters, res, name, now)
+  local held = res.slug and map[res.slug]
+  -- A guild held under another key was renamed: the website's file gives this slug to the guild the game names now
+  -- (Inbox.read checked the payload's own name against it), so the held store takes the new key and name.
+  if held and res.payload and held.key ~= nil and res.key ~= nil and held.key ~= res.key then
+    held.key, held.name = res.key, res.payload.name
   end
   if not res.payload then
     if res.skipped then res.rev = held.inbox.rev end
@@ -631,13 +743,116 @@ function Inbox.run(db, counters, inbox, addonLoaded, guildName, now, opts)
     bump(counters, "inbox_older")
     return res
   end
-  local guild = workingCopy(held or Store.new(guildName, now))
-  applyPayload(guild, res.payload, { key = res.key }, res, now, counters)
-  db.guilds[res.slug] = guild
+  local guild = workingCopy(held or Store.new(name or res.payload.name, now))
+  applyPayload(guild, res.payload, res, now, counters)
+  map[res.slug] = guild
   Inbox.ackMoments(db, res.payload.moments, counters)
+  if map == db.guilds then -- chat is a guild's only; a fault in it is not one in the inbox
+    ns.guard("inbox chat", ns.Chat.Store.fromPayload, db, res.slug, guild, res.payload.chat, res.at, counters)
+  end
   res.payload = nil -- decoded once, not kept
-  Store.pruneGuilds(db.guilds, counters, res.slug)
+  res.applied = true
   return res
+end
+
+function Inbox.run(db, counters, inbox, addonLoaded, guildName, now, opts)
+  local res = Inbox.read(inbox, addonLoaded, guildName, now, opts, knownIn(db.guilds))
+  applyRead(db, db.guilds, counters, res, guildName, now)
+  if res.applied then Store.pruneGuilds(db.guilds, counters, res.slug) end
+  return res
+end
+
+-- Which held groups are active (formats/game.md section 11, Groups). `listed` is the set of slugs the file names. One
+-- that is named is active again. One that is not goes inactive only when `complete`: this read took the whole of a fresh
+-- list, so the names are all the app has. A file older than the one that last touched a group, or than a copy pasted
+-- since, changes nothing for it. `inactive` holds the `at` of the file that said so. A group going inactive loses its
+-- held moments.
+local function settleActive(db, listed, complete, at)
+  for slug, g in pairs(db.groups) do
+    if listed[slug] then
+      if g.inactive and at >= g.inactive then g.inactive = nil end
+    elseif complete and not g.inactive and at >= touched(g) then
+      g.inactive = at
+      local M = ns.Moments and ns.Moments.Store
+      if M then M.dropGroup(db, slug) end
+    end
+  end
+end
+
+-- Every group in the file, whatever guild the character is in or none. Each entry is read and applied on its own: one
+-- that is damaged, or fails part way, leaves its held store as it was and the others are still read. An entry with no
+-- data only names its group.
+function Inbox.runGroups(db, counters, inbox, addonLoaded, now, opts)
+  if fileState(inbox, addonLoaded, now) or inbox.groups == nil then return nil end
+  local out = { list = {} }
+  local n = sequence(inbox.groups, Inbox.MAX_LISTED)
+  if not n then
+    out.damaged = true
+    bump(counters, "inbox_groups_damaged")
+    return out
+  end
+  db.groups = db.groups or {}
+  local inFile, listed = {}, {}
+  -- Only a fresh file whose every entry with data is applied now may make a group inactive: not an old file, a
+  -- damaged, newer or older entry, one past the cap, or one skipped as read before.
+  -- the file's own age decides, whatever a guildmate has sent
+  local complete = ageState(inbox.at, now, nil) == "fresh"
+  local carried = 0
+  for i = 1, n do
+    local e = inbox.groups[i]
+    if namedOnly(e) then
+      listed[e.slug] = true
+      -- What was last read may name another guild, and no moments are recorded for a group in one. A file older than
+      -- the one that last touched the group changes nothing.
+      local g = db.groups[e.slug]
+      if g and inbox.at >= touched(g) then g.guild = e.guild end
+    elseif not entryOk(e) then
+      complete = false
+      bump(counters, "inbox_bad_group")
+    else
+      carried = carried + 1
+      if carried > Inbox.MAX_ENTRIES then
+        complete = false
+      elseif not inFile[e.slug] then
+        inFile[e.slug] = true
+        local ok, res = pcall(function()
+          local res = readGroup(e, inbox.at, now, opts or {}, knownIn(db.groups))
+          return applyRead(db, db.groups, counters, res, nil, now)
+        end)
+        if not ok then
+          ns.noteError("inbox group", res)
+          bump(counters, "inbox_error")
+          res = { state = "damaged", slug = e.slug, group = true, error = tostring(res):sub(1, 200) }
+        end
+        out.list[#out.list + 1] = res
+        listed[e.slug] = true
+        complete = complete and res.applied == true and res.state == "fresh"
+      end
+    end
+  end
+  settleActive(db, listed, complete, inbox.at) -- before the cap, which takes inactive groups first
+  -- A group whose data the file carries is never the one to make room: it would only be read again at the next login.
+  Store.pruneGuilds(db.groups, counters, inFile, "cap_groups")
+  return out
+end
+
+-- What the file is like for the groups, for a character the guild's read says nothing to: { state, at, file } or nil
+-- when nothing is wrong. `file` is true when the file as a whole is at fault (any of fileState's), else the state is
+-- newer or damaged (the list or an entry) or old. `read` is runGroups' result for the same file.
+function Inbox.groupsState(inbox, addonLoaded, now, read)
+  local bad = fileState(inbox, addonLoaded, now)
+  if bad then return { state = bad, file = true } end
+  local worst
+  if read then
+    if read.damaged then worst = "damaged" end
+    for _, r in ipairs(read.list) do
+      if r.state == "newer" then worst = "newer"
+      elseif r.state == "damaged" then worst = worst or "damaged" end
+    end
+  end
+  if worst then return { state = worst } end
+  if ageState(inbox.at, now, nil) == "old" then return { state = "old", at = inbox.at } end
+  return nil
 end
 
 ------------------------------------------------------------------------------------------------------------------
@@ -654,31 +869,113 @@ Inbox.LINES = {
   other_guild = "Tinteán: the inbox has nothing for this guild.",
 }
 
+-- /tintean check's words for the groups.
+Inbox.GROUP_TEXT = {
+  notInInbox = "not in the inbox",
+  inbox = "inbox %s",
+  held = ", rev %d",
+  roster = ", %d on the roster.",
+  yours = " %s is in it.",
+  notYours = " %s isn't in it.",
+  listDamaged = "Tinteán: the inbox's list of groups is damaged.",
+  noGuild = "Tinteán: you are not in a guild.", -- in place of LINES.no_guild when there are groups to report
+}
+
+-- A group's name for a line of text: its held store's, or its slug while nothing is held.
+function Inbox.groupName(slug, g)
+  return ns.Text.clean(g and g.name or slug, ns.Text.CAPS.name)
+end
+
+-- One line per group held, and one per entry of this read that left nothing held; by slug. `read` is runGroups' result
+-- (or nil), `me` the logged-in character's name as the game gives it (or nil: whose the group is goes unsaid).
+function Inbox.groupLines(db, read, me)
+  local T = Inbox.GROUP_TEXT
+  local held = type(db) == "table" and db.groups or {}
+  local results, all = {}, {}
+  for slug in pairs(held) do all[slug] = true end
+  for _, r in ipairs(read and read.list or {}) do
+    results[r.slug], all[r.slug] = r, true
+  end
+  local lines = {}
+  if read and read.damaged then lines[1] = T.listDamaged end
+  local key = type(me) == "string" and ns.Ids.rosterKey(me) or nil
+  for _, slug in ipairs(Store.sortedKeys(all)) do
+    local g, r = held[slug], results[slug]
+    local name = Inbox.groupName(slug, g)
+    local state = r and string.format(T.inbox, Inbox.WORDS[r.state] or tostring(r.state)) or T.notInInbox
+    local line = ns.tag .. " group " .. name .. ": " .. state
+    if not g then
+      line = line .. "."
+    else
+      if g.inbox and type(g.inbox.rev) == "number" then line = line .. string.format(T.held, g.inbox.rev) end
+      local n, mine = Store.roster(g, key)
+      line = line .. string.format(T.roster, n)
+      if key and not g.inactive then -- an inactive group is nobody's, so whose it is goes unsaid
+        line = line .. string.format(mine and T.yours or T.notYours, ns.Text.clean(me, ns.Text.CAPS.name))
+      end
+    end
+    lines[#lines + 1] = line
+  end
+  return lines
+end
+
 local function inboxLoaded()
-  local ok, loaded = ns.try(function() return C_AddOns.IsAddOnLoaded("Tintean_Inbox") end)
-  if ok then return loaded == true end
+  if C_AddOns and C_AddOns.IsAddOnLoaded then return C_AddOns.IsAddOnLoaded("Tintean_Inbox") == true end
   return type(Tintean_Inbox) == "table"
 end
 
 local function readNow(guildName)
   local st = ns.state
   if not st or not st.db then return end
-  local _, t0 = ns.try(debugprofilestop)
-  local now = time()
-  local ok, res = ns.try(Inbox.run, st.db, st.counters, Tintean_Inbox, inboxLoaded(), guildName, now, { peerNewer = ns.peerNewer })
-  local _, t1 = ns.try(debugprofilestop)
+  local t0 = debugprofilestop()
+  local ok, res = ns.guardValue("inbox guild", Inbox.run, st.db, st.counters, Tintean_Inbox, inboxLoaded(), guildName,
+    time(), { peerNewer = ns.peerNewer })
+  local t1 = debugprofilestop()
   if not ok then
-    res = { state = "damaged", error = tostring(res):sub(1, 200) }
+    res = { state = "damaged" }
     bump(st.counters, "inbox_error")
   end
-  res.ms = (type(t0) == "number" and type(t1) == "number") and floor(t1 - t0 + 0.5) or 0
+  res.ms = floor(t1 - t0 + 0.5)
   res.guild = guildName
   ns.inbox = res
   -- A roster or event that has come may settle edits kept unchecked.
   if ns.Sync then
-    ns.try(ns.Sync.recheck)
-    ns.try(ns.Sync.touch)
+    ns.Sync.recheck()
+    ns.Sync.touch()
   end
+end
+
+-- The groups need no guild: read once, as soon as the saved data is ready. ns.inboxGroups is false when the file
+-- has no list of them.
+local function readGroupsNow()
+  local st = ns.state
+  local loaded, now = inboxLoaded(), time()
+  local ok, res = ns.guardValue("inbox groups", Inbox.runGroups, st.db, st.counters, Tintean_Inbox, loaded, now,
+    { peerNewer = ns.peerNewer })
+  if ok then
+    ns.inboxGroupsState = Inbox.groupsState(Tintean_Inbox, loaded, now, res)
+  else
+    ns.inboxGroupsState = { state = "damaged" }
+    bump(st.counters, "inbox_error")
+    res = nil
+    -- What is held may be out of date, so no group counts this session. The read isn't tried again.
+    ns.inboxGroupsFailed = true
+  end
+  ns.inboxGroups = res or false
+  Inbox.groupsChanged()
+end
+
+-- After the inbox is read for groups, or a copy is pasted.
+function Inbox.groupsChanged()
+  if ns.Sync then
+    -- A roster or event that has come may settle edits kept unchecked.
+    ns.Sync.recheckGroups()
+    ns.Sync.touch()
+  end
+  -- A group that no longer counts, or one with a new channel, is let go of at once.
+  if ns.Channels then ns.Channels.update() end
+  -- A group counts for moments only from here on: a party already formed is read again.
+  if ns.Moments and ns.Moments.Party then ns.Moments.Party.later() end
 end
 
 local TRIES = 15
@@ -686,20 +983,33 @@ local TRIES = 15
 -- Waits for the guild name and for the saved data to be ready; either may come a little after login.
 local function attempt(n)
   local st = ns.state
-  local _, guildName = ns.try(GetGuildInfo, "player")
+  -- Guarded apart: the groups' turn never costs the guild its read.
+  if st and st.db and ns.inboxGroups == nil then ns.guard("inbox groups read", readGroupsNow) end
+  local guildName = GetGuildInfo("player")
   if st and st.db and type(guildName) == "string" and guildName ~= "" then
     readNow(guildName)
   elseif n < TRIES and C_Timer then
-    C_Timer.After(2, function() ns.try(attempt, n + 1) end)
+    C_Timer.After(2, ns.guarded("Inbox retry", function() attempt(n + 1) end))
   elseif st and st.db then
     ns.inbox = { state = "no_guild" }
   end
 end
 Inbox.attempt = attempt
 
--- /tintean check. Later tasks add their own lines after this one.
-function ns.check()
+-- The result that says how the inbox is for this character: the guild's read, or with no guild the groups'.
+function Inbox.forCharacter()
   local r = ns.inbox or { state = "unread" }
+  if r.state == "no_guild" then return ns.inboxGroupsState or r end
+  return r
+end
+
+local function guildCheck(hasGroups)
+  local r = ns.inbox or { state = "unread" }
+  if r.state == "no_guild" then
+    ns.out(hasGroups and Inbox.GROUP_TEXT.noGuild or Inbox.LINES.no_guild)
+    r = Inbox.forCharacter()
+    if not r.file then return end -- the groups' own lines say the rest
+  end
   if Inbox.LINES[r.state] then
     ns.out(Inbox.LINES[r.state])
     return
@@ -709,13 +1019,23 @@ function ns.check()
   if r.ms and r.rev then line = line .. ", read in " .. r.ms .. " ms" end
   ns.out(line .. ".")
   if r.at and r.at > 0 then
-    local _, stamp = ns.try(date, "%Y-%m-%d %H:%M", r.at)
+    local stamp = date("%Y-%m-%d %H:%M", r.at)
     if stamp then ns.out(ns.tag .. " inbox file written " .. stamp .. ".") end
   end
+end
+
+-- /tintean check. Later tasks add their own lines after these.
+local baseCheck = ns.check
+function ns.check()
+  if baseCheck then baseCheck() end
+  local groups = Inbox.groupLines(ns.state and ns.state.db, ns.inboxGroups or nil,
+    ns.Receive and ns.Receive.myName() or nil)
+  guildCheck(#groups > 0)
+  for _, l in ipairs(groups) do ns.out(l) end
 end
 
 if type(CreateFrame) == "function" then
   local frame = CreateFrame("Frame")
   frame:RegisterEvent("PLAYER_LOGIN")
-  frame:SetScript("OnEvent", function() ns.try(attempt, 1) end)
+  ns.onEvent(frame, "Inbox", function() attempt(1) end)
 end

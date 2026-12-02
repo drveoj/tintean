@@ -10,9 +10,17 @@ ns.SavedVars = SV
 local Json, Store = ns.Json, ns.Store
 local null = Json.null
 
-SV.SCHEMA = 5
+SV.SCHEMA = 7
 SV.PROTO = 1
-SV.ERROR_RING = 50
+-- The two maps of stores, one entry per circle: what repair, freeze, thaw and the caps walk.
+local CIRCLES = {
+  { field = "guilds", damaged = "guild_damaged", capped = "cap_guilds" },
+  { field = "groups", damaged = "group_damaged", capped = "cap_groups" },
+}
+local Errors = ns.Errors
+-- `channels` (Net/Channels.lua): per character, the chat channels the addon has joined; and its caps.
+SV.CHANNEL_NAMES = 16
+SV.CHANNEL_CHARACTERS = 50
 -- MIGRATIONS[n](db) turns a schema n-1 table into schema n.
 SV.MIGRATIONS = {}
 
@@ -67,6 +75,19 @@ SV.MIGRATIONS[5] = function(db)
   end
 end
 
+-- 6: a store per group beside the guilds' (decisions.md 29 Nov, "A group is a circle of its own", section 7). Nothing
+-- else changes.
+SV.MIGRATIONS[6] = function(db)
+  if type(db.groups) ~= "table" then db.groups = {} end
+end
+
+-- 7: guild chat (formats/chat/README.md): the switch, on by default, and the store. Nothing else changes.
+SV.MIGRATIONS[7] = function(db)
+  if type(db.settings) ~= "table" then db.settings = {} end
+  if db.settings.chat == nil then db.settings.chat = true end
+  if type(db.chat) ~= "table" then db.chat = {} end
+end
+
 SV.NOTICE = {
   title = "Your saved data is from a newer Tinteán.",
   line = "Update the addon, then reload. Until you do, Tinteán saves nothing. You still receive what guildmates send.",
@@ -83,12 +104,12 @@ local function isInt(x) return type(x) == "number" and x == math.floor(x) and x 
 
 local function defaultSettings()
   return { chatLine = true, toast = true, loginReminder = true, remind15 = true, sound = false,
-    minimap = { hide = false, angle = 225 }, share = true, moments = true }
+    minimap = { hide = false, angle = 225 }, share = true, moments = true, chat = true }
 end
 
 local function fresh()
-  return { schema = SV.SCHEMA, settings = defaultSettings(), tour = { shown = 0, at = 0 }, guilds = {}, moments = {},
-    diag = { errors = {}, last = {} } }
+  return { schema = SV.SCHEMA, settings = defaultSettings(), tour = { shown = 0, at = 0 }, guilds = {}, groups = {},
+    moments = {}, chat = {}, diag = { errors = {}, last = {} } }
 end
 
 local function deepCopy(v)
@@ -119,12 +140,17 @@ local function thawOne(v)
   if n == 1 then return null end
 end
 
--- Works on a copy and swaps it in only when it is whole.
+-- Works on copies and swaps them in only when all are whole.
 function SV.freeze(db)
-  if not db.guilds then return end
-  local g = deepCopy(db.guilds)
-  walk(g, freezeOne, 0)
-  db.guilds = g
+  local frozen = {}
+  for _, c in ipairs(CIRCLES) do
+    if db[c.field] then
+      local g = deepCopy(db[c.field])
+      walk(g, freezeOne, 0)
+      frozen[c.field] = g
+    end
+  end
+  for field, g in pairs(frozen) do db[field] = g end
 end
 
 -- Arrays lose their marker in the file (an empty one would come back as an object): put it back where the shapes have one.
@@ -144,12 +170,16 @@ local function remarkAll(t)
 end
 
 function SV.thaw(db)
-  if not db.guilds then return end
-  walk(db.guilds, thawOne, 0)
-  for _, g in pairs(db.guilds) do
-    if type(g) == "table" then
-      for _, f in ipairs({ "records", "pending" }) do remarkAll(g[f]) end
-      if type(g.mine) == "table" then remarkAll(g.mine.pending) end
+  for _, c in ipairs(CIRCLES) do
+    local map = db[c.field]
+    if map then
+      walk(map, thawOne, 0)
+      for _, g in pairs(map) do
+        if type(g) == "table" then
+          for _, f in ipairs({ "records", "pending" }) do remarkAll(g[f]) end
+          if type(g.mine) == "table" then remarkAll(g.mine.pending) end
+        end
+      end
     end
   end
 end
@@ -171,7 +201,7 @@ local function repairPending(pending, epoch, counters)
   end
 end
 
--- Whether a guild's table has the shape Store works with; fills what is missing.
+-- Whether a guild's or a group's table has the shape Store works with; fills what is missing.
 local function repairGuild(key, g, counters)
   if type(key) ~= "string" or type(g) ~= "table" then return nil end
   if g.name ~= nil and type(g.name) ~= "string" then return nil end
@@ -188,6 +218,9 @@ local function repairGuild(key, g, counters)
   for _, v in pairs(g.settled or {}) do
     if type(v) ~= "number" then return nil end
   end
+  if g.inactive ~= nil and not whole(g.inactive) then g.inactive = 0 end -- stays inactive until a file lists it
+  if not whole(g.pasted) then g.pasted = nil end
+  if type(g.chatOn) ~= "boolean" then g.chatOn = nil end
   if not whole(g.epoch) then g.epoch = 0 end
   repairPending(g.pending or {}, g.epoch, counters)
   if type(g.mine) ~= "table" then g.mine = nil end -- Store.new supplies an empty one below; the guild and its pending stay
@@ -214,14 +247,51 @@ local function repairGuild(key, g, counters)
   return g
 end
 
--- Runs the migrations from `schema` up to ours on a copy; returns the migrated table, or nil on a failed step.
+-- The lists of joined channels, kept to their shape and caps; anything else in them is dropped (a dropped name's
+-- channel is then never left). Added within schema 6: no migration, and none held is no field.
+local function repairChannels(all)
+  if type(all) ~= "table" then return nil end
+  local out, n = {}, 0
+  local named = {} -- only these can be sorted
+  for key, list in pairs(all) do
+    if type(key) == "string" then named[key] = list end
+  end
+  for _, key in ipairs(Store.sortedKeys(named)) do
+    local list, kept = named[key], {}
+    if type(list) == "table" then
+      for i = 1, math.min(#list, SV.CHANNEL_NAMES) do
+        if type(list[i]) == "string" and #list[i] <= 31 then kept[#kept + 1] = list[i] end
+      end
+    end
+    if #kept > 0 and n < SV.CHANNEL_CHARACTERS then out[key], n = kept, n + 1 end
+  end
+  return n > 0 and out or nil
+end
+
+-- The error ring as loaded: damaged entries go, the rest are kept to their shape and caps (decisions.md, M41.2).
+local function repairErrors(ring)
+  local kept = {}
+  for _, e in ipairs(ring) do
+    if type(e) == "table" and type(e.at) == "number" and type(e.where) == "string" and type(e.msg) == "string" then
+      e.where, e.msg = e.where:sub(1, Errors.WHERE_MAX), e.msg:sub(1, Errors.TEXT_MAX)
+      e.stack = type(e.stack) == "string" and e.stack:sub(1, Errors.TEXT_MAX) or nil
+      if type(e.v) ~= "string" then e.v = nil end
+      if not (whole(e.n) and e.n >= 1) then e.n = 1 end
+      kept[#kept + 1] = e
+    end
+  end
+  while #kept > Errors.RING do table.remove(kept, 1) end
+  return kept
+end
+
+-- Runs the migrations from `schema` up to ours on a copy; returns the migrated table, or nil and why on a failed step.
 function SV.migrate(db, migrations)
   local work = deepCopy(db)
   for n = (db.schema or 0) + 1, SV.SCHEMA do
     local step = migrations[n]
-    if type(step) ~= "function" then return nil end
-    local ok = pcall(step, work)
-    if not ok then return nil end
+    if type(step) ~= "function" then return nil, "no migration " .. n end
+    local ok, why = pcall(step, work)
+    if not ok then return nil, why end
     work.schema = n
   end
   return work
@@ -231,8 +301,9 @@ end
 local function prepare(before, counters, now, migrations)
   local db = deepCopy(before)
   if db.schema < SV.SCHEMA then
-    db = SV.migrate(db, migrations or SV.MIGRATIONS)
-    if not db then return nil end
+    local migrated, why = SV.migrate(db, migrations or SV.MIGRATIONS)
+    if not migrated then return nil, why end
+    db = migrated
   end
   local d = fresh()
   for k, v in pairs(d) do
@@ -241,14 +312,17 @@ local function prepare(before, counters, now, migrations)
   for k, v in pairs(d.settings) do
     if db.settings[k] == nil then db.settings[k] = deepCopy(v) end
   end
-  if type(db.diag.errors) ~= "table" then db.diag.errors = {} end
+  db.diag.errors = repairErrors(type(db.diag.errors) == "table" and db.diag.errors or {})
   if type(db.diag.last) ~= "table" then db.diag.last = {} end
-  local guilds = {}
-  for key, g in pairs(db.guilds) do
-    guilds[key] = repairGuild(key, g, counters)
-    if guilds[key] == nil then bump(counters, "guild_damaged") end
+  for _, c in ipairs(CIRCLES) do
+    local kept = {}
+    for key, g in pairs(db[c.field]) do
+      kept[key] = repairGuild(key, g, counters)
+      if kept[key] == nil then bump(counters, c.damaged) end
+    end
+    db[c.field] = kept
   end
-  db.guilds = guilds
+  db.channels = repairChannels(db.channels)
   SV.thaw(db)
   SV.pruneAll(db, now, counters)
   return db
@@ -267,30 +341,33 @@ function SV.load(before, now, migrations)
   elseif before.schema > SV.SCHEMA then
     st.db, st.readOnly, st.notice = fresh(), true, SV.NOTICE
   else
-    local ok, db = pcall(prepare, before, st.counters, now, migrations)
+    local ok, db, why = pcall(prepare, before, st.counters, now, migrations)
     if ok and db then
       st.db = db
     else
       st.counters = {}
       st.db, st.readOnly, st.notice = fresh(), true, SV.MIGRATION_NOTICE
+      SV.logError(st.db, now, ok and "migrate" or "load", Errors.message(ok and why or db))
     end
   end
   return st
 end
 
--- Prune every guild and the guild cap. Only after an inbox read, a paste, a completed transfer, and at login:
+-- Prune every guild and group, and both caps. Only after an inbox read, a paste, a completed transfer, and at login:
 -- never in the middle of a transfer (Store.prune drops sign-ups whose event has not arrived yet).
 function SV.pruneAll(db, now, counters, current)
-  for _, g in pairs(db.guilds) do Store.prune(g, now, counters) end
-  Store.pruneGuilds(db.guilds, counters, current)
+  for _, c in ipairs(CIRCLES) do
+    for _, g in pairs(db[c.field]) do Store.prune(g, now, counters) end
+    Store.pruneGuilds(db[c.field], counters, current, c.capped)
+  end
   local M = ns.Moments
-  if M and M.Store then pcall(M.Store.prune, db, now, counters) end
+  -- Its own guard: damaged moments must not make the load, and so the session, read-only.
+  if M and M.Store then ns.guard("moments prune", M.Store.prune, db, now, counters) end
+  if ns.Chat and ns.Chat.Store then ns.guard("chat prune", ns.Chat.Store.prune, db, now, counters) end
 end
 
-function SV.logError(db, now, where, msg)
-  local ring = db.diag.errors
-  ring[#ring + 1] = { at = now, where = where, msg = tostring(msg):sub(1, 300) }
-  while #ring > SV.ERROR_RING do table.remove(ring, 1) end
+function SV.logError(db, now, where, msg, stack)
+  Errors.add(db.diag.errors, now, where, msg, stack)
 end
 
 -- At PLAYER_LOGOUT. Read-only mode writes nothing. A failure keeps the previous `out` and never stops logout.
@@ -306,32 +383,37 @@ function SV.logout(st, now, addon, opts)
   local ok, out, failed = pcall(build, db, now, addon)
   if ok and type(out) == "table" then
     db.out = out
-    for key, code in pairs(failed or {}) do SV.logError(db, now, "export", key .. ": " .. tostring(code)) end
+    for _, code in pairs(failed or {}) do SV.logError(db, now, "export", tostring(code)) end -- never the circle's name
   else
-    SV.logError(db, now, "export", out)
+    SV.logError(db, now, "export", Errors.message(out))
   end
   db.written = { at = now, addon = addon, proto = SV.PROTO }
   db.diag.last = deepCopy(st.counters)
   local fok, why = pcall(SV.freeze, db)
-  if not fok then SV.logError(db, now, "freeze", why) end
+  if not fok then SV.logError(db, now, "freeze", Errors.message(why)) end
 end
 
 if type(CreateFrame) == "function" then
   local frame = CreateFrame("Frame")
   frame:RegisterEvent("ADDON_LOADED")
   frame:RegisterEvent("PLAYER_LOGOUT")
-  frame:SetScript("OnEvent", function(_, event, name)
+  ns.onEvent(frame, "SavedVars", function(_, event, name)
     if event == "ADDON_LOADED" and name == addonName then
-      local ok, st = ns.try(SV.load, Tintean, time())
-      if not ok then st = { db = fresh(), readOnly = true, counters = {} } end
+      -- Held first, so that a load that fails leaves a read-only session with somewhere to record it.
+      ns.state = { db = fresh(), readOnly = true, counters = {} }
+      local held = ns.state.db.diag.errors -- what is recorded while it loads
+      local st = SV.load(Tintean, time())
       ns.state = st
-      if not st.readOnly then Tintean = st.db end
+      if not st.readOnly then Tintean = st.db end -- first: nothing after it may keep the session from being saved
+      for _, e in ipairs(held) do Errors.early[#Errors.early + 1] = e end
+      Errors.flush(st.db)
       if st.notice then
         ns.print(ns.tag .. " " .. st.notice.title .. (st.notice.line and (" " .. st.notice.line) or ""))
       end
     elseif event == "PLAYER_LOGOUT" and ns.state then
-      if ns.Report then ns.try(ns.Report.logout) end -- the game's roster as it stands, before the export is built
-      ns.try(SV.logout, ns.state, time(), ns.version)
+      -- The game's roster as it stands, before the export is built; a failure there must not stop the export.
+      if ns.Report then ns.guard("logout roster", ns.Report.logout) end
+      SV.logout(ns.state, time(), ns.version)
     end
   end)
 end

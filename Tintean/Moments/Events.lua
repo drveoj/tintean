@@ -1,6 +1,8 @@
 -- The events that become moments (formats/moments/README.md section 3; docs/research/skald.md for which events the game
--- gives). Every moment goes through Party.note, so nothing is noted solo or with the switch off. Each event is registered on
--- its own inside pcall: one the client lacks is listed (`Events.missing`) and its kind is never noted. Handlers only record:
+-- gives). Every moment goes through Party.note, so nothing is noted solo or with the switch off, and each goes to every
+-- circle with a party in effect; where what is noted depends on the circle (names, first times), it is worked out for each.
+-- Each event is registered on
+-- its own through ns.call: one the client lacks is listed (`Events.missing`) and its kind is never noted. Handlers only record:
 -- values the game flags secret are dropped, scans (skills, reputation) do not run in combat, nothing runs per frame, and
 -- during a boss encounter moments are held (with their own time and place) and noted when it ends.
 local _, ns = ...
@@ -18,19 +20,14 @@ Events.noted = {}     -- kind -> moments noted this session
 Events.skipped = {}   -- why -> moments not noted this session (alone, off, night_soft, secret, ...)
 Events.QUEUE_MAX = 60
 
-local state = { enc = nil, queue = {}, dead = false, offer = nil, inst = nil, skills = nil, factions = nil, scanned = 0, skillScanned = 0, noted = nil,
+local state = { enc = nil, queue = {}, dead = false, offer = nil, inst = nil, skills = nil, factions = nil, scanned = 0, skillScanned = 0,
   taxi = false, lastKill = nil }
 Events.state = state
 
 local H = {}
 Events.handlers = H
 
-local function call(fn, ...)
-  if type(fn) ~= "function" then return nil end
-  local r = { pcall(fn, ...) }
-  if not r[1] then return nil end
-  return unpack(r, 2, 20)
-end
+local call = ns.collect -- GetItemInfo and GetAchievementInfo answer too many values for a bare pcall
 
 local function num(v) return type(v) == "number" and Clock.plain(v) and v or nil end
 local function str(v) return type(v) == "string" and Clock.plain(v) and Store.text(v) or nil end
@@ -41,15 +38,26 @@ local function result(kind, seq, why)
   return seq
 end
 
--- Notes a moment now, or holds it while a boss encounter is open. `lvl` overrides the level read.
-function Events.emit(kind, what, lvl)
-  if not (Party.enabled() and Party.state.active) then return result(kind, nil, "alone") end
+local function noting() return Party.enabled() and Party.active() end
+
+-- Notes a moment now, or holds it while a boss encounter is open. `lvl` overrides the level read; `what` and `done` are
+-- Party.note's (`done` is not called for a held moment).
+function Events.emit(kind, what, lvl, done)
+  if not noting() then return result(kind, nil, "alone") end
   if state.enc then
     if #state.queue >= Events.QUEUE_MAX then return result(kind, nil, "queue_full") end
-    state.queue[#state.queue + 1] = { kind = kind, what = what, snap = Party.snapshot(lvl) }
+    -- Only the circles with a party now get it, each with what is its own now: one whose party begins before the fight
+    -- ends gets none of what came before.
+    local made = {}
+    for _, c in ipairs(Party.current()) do
+      ns.guard("Moments hold", function()
+        if type(what) == "function" then made[c.id] = what(c) else made[c.id] = what end
+      end)
+    end
+    state.queue[#state.queue + 1] = { kind = kind, what = function(c) return made[c.id] end, snap = Party.snapshot(lvl) }
     return nil
   end
-  local seq, why = Party.note(kind, what, lvl and Party.snapshot(lvl) or nil)
+  local seq, why = Party.note(kind, what, lvl and Party.snapshot(lvl) or nil, done)
   return result(kind, seq, why)
 end
 
@@ -59,20 +67,23 @@ local function flush()
   for _, m in ipairs(q) do result(m.kind, Party.note(m.kind, m.what, m.snap)) end
 end
 
-local function selfKey() return (select(2, Party.where())) end
-
--- A name the game gave -> the roster key of that member of the party, or nil and the name to show.
-local function who(name)
+-- A name the game gave -> the roster key of that member of a circle's party, or nil and the name to show for one of its
+-- others. Someone who isn't in the party is not named at all (Q201).
+local function who(party, name)
   local shown = str(name)
   if not shown then return nil, nil end
   local r = Ids.rosterKey(shown)
-  for _, k in ipairs(Party.state.keys or {}) do
-    if k == r or k:sub(1, #r + 1) == r .. " " then return k end -- the game may give the first name only
+  local function is(k) return k == r or k:sub(1, #r + 1) == r .. " " end -- the game may give the first name only
+  for _, k in ipairs(party.keys) do
+    if is(k) then return k end
   end
-  return nil, shown
+  for _, other in ipairs(party.others) do
+    if is(Ids.rosterKey(other)) then return nil, shown end
+  end
+  return nil, nil
 end
 
-local function inCombat() return ns.closed(InCombatLockdown) end
+local function inCombat() return InCombatLockdown() ~= false end
 
 ---------------------------------------------------------------------------------------------- the person
 
@@ -123,7 +134,10 @@ local function finishRevive()
   state.offer = nil
   if offer and at and at - offer.at <= 60 then
     how = "res"
-    Events.emit("res", { from = offer.key, to = selfKey(), other = offer.other })
+    Events.emit("res", function(c)
+      local key, other = who(offer.parties[c.id] or c, offer.name)
+      return { from = key, to = c.ckey, other = other }
+    end)
   end
   Events.emit("revive", { how = how })
 end
@@ -138,7 +152,7 @@ local function revived(how)
   end
   state.reviving, state.how = true, how
   if type(C_Timer) == "table" and type(C_Timer.After) == "function" then
-    if not ns.try(C_Timer.After, Events.REVIVE_WAIT, function() ns.try(finishRevive) end) then finishRevive() end
+    C_Timer.After(Events.REVIVE_WAIT, ns.guarded("Moments revive", finishRevive))
   else
     finishRevive()
   end
@@ -155,8 +169,9 @@ end
 function H.RESURRECT_REQUEST(name)
   local at = Clock.now()
   if not at or not state.dead then return end
-  local key, shown = who(name)
-  state.offer = { at = at, key = key, other = shown }
+  local parties = {} -- each party as it is when the offer comes
+  for _, c in ipairs(Party.current()) do parties[c.id] = c end
+  state.offer = { at = at, name = str(name), parties = parties }
 end
 
 -- Resurrection spells by id (Resurrection, Redemption, Ancestral Spirit, Revive, Rebirth, Raise Ally): the ones this
@@ -166,9 +181,12 @@ Events.RES_SPELLS = { [2006] = true, [7328] = true, [2008] = true, [50769] = tru
 function H.UNIT_SPELLCAST_SUCCEEDED(unit, _, spell)
   if unit ~= "player" or not Events.RES_SPELLS[num(spell)] then return end
   if inCombat() or call(UnitIsPlayer, "target") ~= true then return end
-  local key, shown = who(call(GetUnitName, "target", true))
-  if not (key or shown) then return end -- no one readable to name: nothing is noted
-  Events.emit("res", { from = selfKey(), to = key, other = shown })
+  local name = str(call(GetUnitName, "target", true))
+  if not name then return end -- no one readable to name: nothing is noted
+  Events.emit("res", function(c)
+    local key, other = who(c, name)
+    return { from = c.ckey, to = key, other = other }
+  end)
 end
 
 ---------------------------------------------------------------------------------------------- places
@@ -195,36 +213,50 @@ local function remember(zones, key, keep1, keep2)
   end
 end
 
+-- A circle's stream for this character, made when missing: what it remembers (zones, flown) is its own.
+local function entryFor(c) return Store.entry(ns.state.db, c.id, c.ckey, true) end
+
 -- The first time this character is in a zone or subzone while grouped (what it is grouped for is remembered, so a
 -- place seen alone is still new the first time it is seen in a group).
 local function zoneCheck()
-  if not (Party.enabled() and Party.state.active) then return end
-  local gkey, ckey = Party.where()
-  if not gkey then return end
+  if not noting() then return end
+  local circles = Party.current()
+  if #circles == 0 then return end
   local s = Party.snapshot()
   local base = s.map or s.zone
   if not base then return end
-  local e = Store.entry(ns.state.db, gkey, ckey, true)
   local zk, sk = "z:" .. base, s.sub and ("s:" .. base .. ":" .. s.sub) or nil
-  local first
-  if not e.zones[zk] then
-    first = "zone"
-  elseif sk and not e.zones[sk] then
-    first = "sub"
+  local firsts = {}
+  for _, c in ipairs(circles) do
+    ns.guard("Moments zone", function()
+      local zones = entryFor(c).zones
+      local first = (not zones[zk] and "zone") or (sk and not zones[sk] and "sub") or nil
+      if first then
+        firsts[c.id] = { first = first }
+        remember(zones, zk, zk, sk)
+        if sk then remember(zones, sk, zk, sk) end
+      end
+    end)
   end
-  if not first then return end
-  remember(e.zones, zk, zk, sk)
-  if sk then remember(e.zones, sk, zk, sk) end
-  Events.emit("zone", { first = first })
+  if next(firsts) then Events.emit("zone", function(c) return firsts[c.id] end) end
 end
 
--- The instance the player is in is noted once, as soon as a party is in effect (also when the party began after the
--- player went in). A reload inside one, or going in alone, is not an entry; `noted` is the instance a dungeon was noted for.
+-- The instance the player is in is noted once for each circle, as soon as its party is in effect (also when the party
+-- began after the player went in). A reload inside one, or going in alone, is not an entry: `noted` holds the circles a
+-- dungeon was noted for, and `reloaded` counts them all as noted.
 function Events.noteDungeon()
   local i = state.inst
-  if not i or state.noted == i.id or not (Party.enabled() and Party.state.active) then return end
-  state.noted = i.id
-  Events.emit("dungeon", { inst = i.id, name = i.name, type = i.type, diff = i.diff })
+  if not i or i.reloaded or not noting() then return end
+  local due = {}
+  for _, c in ipairs(Party.current()) do
+    if not i.noted[c.id] then
+      i.noted[c.id], due[c.id] = true, true
+    end
+  end
+  if not next(due) then return end
+  Events.emit("dungeon", function(c)
+    return due[c.id] and { inst = i.id, name = i.name, type = i.type, diff = i.diff } or nil
+  end)
 end
 
 local function instanceCheck(reload)
@@ -233,12 +265,10 @@ local function instanceCheck(reload)
   local here = id and ({ party = 1, raid = 1, pvp = 1, arena = 1, scenario = 1 })[itype] and id or nil
   local was = state.inst
   if here ~= (was and was.id) then
-    state.inst = here and { id = here, name = str(name), type = itype, diff = num(diff) } or nil
-    if was and state.noted == was.id then
-      state.noted = nil
-      Events.emit("dungeon_left", { inst = was.id })
+    state.inst = here and { id = here, name = str(name), type = itype, diff = num(diff), noted = {}, reloaded = reload } or nil
+    if was and (was.reloaded or next(was.noted)) then
+      Events.emit("dungeon_left", function(c) return (was.reloaded or was.noted[c.id]) and { inst = was.id } or nil end)
     end
-    if here and reload then state.noted = here end
   end
   Events.noteDungeon()
 end
@@ -258,17 +288,14 @@ end
 -- Landing from a taxi: control is lost with the taxi flag a moment later, and comes back on landing.
 function H.PLAYER_CONTROL_LOST()
   local function check() if call(UnitOnTaxi, "player") == true then state.taxi = true end end
-  if type(C_Timer) == "table" and type(C_Timer.After) == "function" then ns.try(C_Timer.After, 1, check) else check() end
+  if type(C_Timer) == "table" and type(C_Timer.After) == "function" then C_Timer.After(1, ns.guarded("Moments taxi", check)) else check() end
 end
 
 function H.PLAYER_CONTROL_GAINED()
   if not state.taxi or call(UnitOnTaxi, "player") == true then return end
   state.taxi = false
-  local gkey, ckey = Party.where()
-  local e = gkey and Store.entry(ns.state.db, gkey, ckey, true)
-  if not e then return end
-  local first = not e.flown
-  if Events.emit("flight", { first = first }) then e.flown = true end
+  Events.emit("flight", function(c) return { first = not entryFor(c).flown } end, nil,
+    function(c) entryFor(c).flown = true end)
 end
 
 ---------------------------------------------------------------------------------------------- things earned
@@ -381,10 +408,9 @@ end
 
 ---------------------------------------------------------------------------------------------- bosses
 
--- Pulls of this boss and difficulty in the local night held (this one is not yet counted).
-local function pullsBefore(enc, diff)
-  local gkey, ckey = Party.where()
-  local e = gkey and Store.entry(ns.state.db, gkey, ckey)
+-- Pulls of this boss and difficulty in a circle's local night held (this one is not yet counted).
+local function pullsBefore(c, enc, diff)
+  local e = Store.entry(ns.state.db, c.id, c.ckey)
   if not e then return 0 end
   local spans = Store.nights(e.list)
   local last, n = spans[#spans], 0
@@ -400,16 +426,20 @@ local function groupSize(v) return num(v) or num(call(GetNumGroupMembers)) end
 function H.ENCOUNTER_START(enc, name, diff, size)
   enc, diff = num(enc), num(diff)
   if not (enc and diff) then return tally(Events.skipped, "secret") end
-  local what = { enc = enc, name = str(name), diff = diff, size = groupSize(size) }
-  local tries = pullsBefore(enc, diff) + 1
-  state.enc = what
-  what = { enc = enc, name = what.name, diff = diff, size = what.size, try = tries }
-  Events.emit("boss_pull", what)
+  local boss, count = str(name), groupSize(size)
+  state.enc = enc
+  Events.emit("boss_pull", function(c)
+    return { enc = enc, name = boss, diff = diff, size = count, try = pullsBefore(c, enc, diff) + 1 }
+  end)
 end
 
 function H.ENCOUNTER_END(enc, name, diff, size, success)
   enc, diff = num(enc), num(diff)
   local ok = num(success)
+  -- The encounter is closed and what was held is noted before the result is worked out, so a failure there can't leave
+  -- every later moment held.
+  state.enc = nil
+  flush()
   if enc and diff and ok then
     local what = { enc = enc, name = str(name), diff = diff, size = groupSize(size) }
     if ok == 1 then state.lastKill = { enc = enc, at = Clock.now() } end
@@ -417,8 +447,6 @@ function H.ENCOUNTER_END(enc, name, diff, size, success)
   else
     tally(Events.skipped, "secret")
   end
-  state.enc = nil
-  flush()
 end
 
 -- A kill with no encounter open (and not just seen by ENCOUNTER_END) is noted here.
@@ -438,7 +466,7 @@ end
 -- Registers each event on its own; an event the frame will not take is listed in Events.missing.
 function Events.register(frame, list)
   for _, e in ipairs(list) do
-    if not pcall(frame.RegisterEvent, frame, e) then Events.missing[#Events.missing + 1] = e end
+    if not ns.call("Moments register", frame.RegisterEvent, frame, e) then Events.missing[#Events.missing + 1] = e end
   end
 end
 
@@ -452,17 +480,17 @@ Events.LIST = {
 
 function Events.dispatch(event, ...)
   local h = H[event]
-  if h then ns.try(h, ...) end
+  if h then h(...) end
 end
 
 local frame = type(CreateFrame) == "function" and CreateFrame("Frame") or nil
 if frame then
   Events.register(frame, Events.LIST)
   -- Only the player's own casts, asked for as such so the game does not call this for other units.
-  if not (type(frame.RegisterUnitEvent) == "function" and pcall(frame.RegisterUnitEvent, frame, "UNIT_SPELLCAST_SUCCEEDED", "player")) then
+  if not ns.call("Moments register", frame.RegisterUnitEvent, frame, "UNIT_SPELLCAST_SUCCEEDED", "player") then
     Events.missing[#Events.missing + 1] = "UNIT_SPELLCAST_SUCCEEDED"
   end
-  frame:SetScript("OnEvent", function(_, event, ...) Events.dispatch(event, ...) end)
+  ns.onEvent(frame, "Moments", function(_, event, ...) Events.dispatch(event, ...) end)
 end
 
 ---------------------------------------------------------------------------------------------- /tintean check
@@ -496,7 +524,7 @@ end
 
 local baseCheck = ns.check
 function ns.check()
-  if baseCheck then ns.try(baseCheck) end
+  if baseCheck then baseCheck() end
   for _, l in ipairs(Events.lines()) do ns.out(l) end
 end
 

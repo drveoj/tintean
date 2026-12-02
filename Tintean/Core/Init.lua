@@ -1,27 +1,49 @@
 -- Tintean: the addon table, the version and the /tintean command.
--- No network, no chat posting, no hooks; every game call goes through ns.try.
+-- No network, no chat posting, no hooks. The rule for guarding calls is docs/decisions.md, M41.2.
 local _, ns = ...
 ns = ns or {}
 
-ns.version = "0.1.4"
+ns.version = "1.0.0"
 ns.tag = "Tinteán:"
 
--- Call fn(...) so that a missing function or an error cannot reach the player.
--- Returns ok, then whatever fn returned.
-function ns.try(fn, ...)
-  if type(fn) ~= "function" then return false end
-  return pcall(fn, ...)
+-- A new table with `t`'s fields (not copies of what they hold).
+function ns.shallow(t)
+  local out = {}
+  for k, v in pairs(t) do out[k] = v end
+  return out
+end
+
+-- Whether `issecretvalue` flags a value the game won't let us read. It answers for any value.
+function ns.secret(v)
+  return type(issecretvalue) == "function" and issecretvalue(v) == true
+end
+
+local function pack(...) return { n = select("#", ...), ... } end
+local function packed(fn, ...) return pack(fn(...)) end -- inside pcall, so that pcall answers one table
+
+-- fn(...)'s returns, or nothing for a missing function or an error. Safe however many there are: Lua 5.1's pcall pushes
+-- its boolean without checking stack room and Forever's client asserts on that, so about twenty or more values through
+-- pcall crash the game. A call with a long or unknown return list goes through here, or is made directly.
+-- Never hand ns.collect, or a function that ends in it, to pcall.
+function ns.collect(fn, ...)
+  if type(fn) ~= "function" then return nil end
+  local ok, r = pcall(packed, fn, ...)
+  if not ok then
+    ns.noteError("collect", r)
+    return nil
+  end
+  return unpack(r, 1, r.n)
 end
 
 -- A gate check that fails shut: true unless fn ran and answered exactly false.
 -- A missing function, an error or a non-boolean answer all count as shut.
 function ns.closed(fn, ...)
-  local ok, v = ns.try(fn, ...)
+  local ok, v = ns.call("closed", fn, ...)
   return not (ok and v == false)
 end
 
 function ns.print(text)
-  ns.try(print, tostring(text))
+  print(tostring(text))
 end
 
 -- Everything the debug commands say: printed to chat, kept in a ring of the last
@@ -41,19 +63,15 @@ function ns.out(text)
 end
 
 local function buildDate()
-  local _, ver, num = ns.try(GetBuildInfo)
+  local ver, num = GetBuildInfo()
   return tostring(ver or "?") .. " (" .. tostring(num or "?") .. ")"
 end
 
 function ns.reportText()
-  local _, stamp = ns.try(date, "%Y-%m-%d %H:%M:%S")
-  local lines = { "Tinteán " .. ns.version .. ", game " .. buildDate() .. ", " .. tostring(stamp or "?") }
+  local lines = { "Tinteán " .. ns.version .. ", game " .. buildDate() .. ", " .. date("%Y-%m-%d %H:%M:%S") }
   for _, l in ipairs(ns.ring) do lines[#lines + 1] = l end
   for _, fn in ipairs(ns.reportExtra or {}) do
-    local ok, extra = ns.try(fn)
-    if ok and type(extra) == "table" then
-      for _, l in ipairs(extra) do lines[#lines + 1] = tostring(l) end
-    end
+    for _, l in ipairs(fn()) do lines[#lines + 1] = tostring(l) end
   end
   return table.concat(lines, "\n")
 end
@@ -65,20 +83,21 @@ function ns.registerDebug(name, fn)
   ns.debugCommands[name] = fn
 end
 
+-- Runs a command that speaks through ns.out, then opens what it said in the copy window. It is a boundary of its own,
+-- so the lines said before a failure still show. False when it failed.
+local function runShown(where, fn, ...)
+  ns.pending = {}
+  local ok = ns.guard(where, fn, ...)
+  local lines = ns.pending
+  ns.pending = nil
+  if #lines > 0 and ns.CopyBox then ns.CopyBox.show("Check", table.concat(lines, "\n")) end
+  return ok
+end
+
 local function runDebug(rest)
   local name, args = rest:match("^(%S+)%s*(.-)%s*$")
   local fn = name and ns.debugCommands[name]
-  if fn then
-    ns.pending = {}
-    local ok, err = ns.try(fn, args)
-    local lines = ns.pending
-    ns.pending = nil
-    if #lines > 0 and ns.CopyBox then ns.try(ns.CopyBox.show, "Check", table.concat(lines, "\n")) end
-    if not ok then
-      ns.lastDebugError = err -- for tests; never printed
-      ns.print(ns.tag .. " debug " .. name .. " failed.")
-    end
-  end
+  if fn and not runShown("slash debug", fn, args) then ns.print(ns.tag .. " debug " .. name .. " failed.") end
 end
 
 function ns.handleSlash(msg)
@@ -89,7 +108,7 @@ function ns.handleSlash(msg)
     return
   end
   if word and word:lower() == "check" and ns.check then
-    ns.try(ns.check)
+    runShown("slash check", ns.check)
     return
   end
   if ns.slash and ns.slash(msg) then return end
@@ -99,7 +118,8 @@ end
 
 SLASH_TINTEAN1 = "/tintean"
 if type(SlashCmdList) == "table" then
-  SlashCmdList["TINTEAN"] = ns.handleSlash
+  -- Errors.lua loads next, so ns.guard is looked up when the command is typed.
+  SlashCmdList["TINTEAN"] = function(msg) ns.guard("slash", ns.handleSlash, msg) end
 end
 
 -- /tintean debug report: everything the debug commands printed this session, in one block.

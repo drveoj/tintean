@@ -10,7 +10,8 @@ local Text = {}
 ns.Text = Text
 
 -- Caps in characters (game.md section 12).
-Text.CAPS = { title = 80, text = 600, notes = 2000, note = 200, name = 80, warning = 1000 }
+-- ask: one line of what an event asks (the website's sentence round at most 120 typed letters).
+Text.CAPS = { title = 80, text = 600, notes = 2000, note = 200, name = 80, warning = 1000, ask = 200 }
 
 local sbyte, ssub = string.byte, string.sub
 
@@ -53,30 +54,51 @@ local function hidden(ch)
   return false
 end
 
+-- The well-formed characters of `s` in order, as an iterator of (character, its width); ill-formed bytes are passed over.
+local function characters(s)
+  local i, len = 1, #s
+  return function()
+    while i <= len do
+      local w = width(s, i)
+      if w > 0 then
+        local ch = ssub(s, i, i + w - 1)
+        i = i + w
+        return ch, w
+      end
+      i = i + 1
+    end
+  end
+end
+
+-- `s` without its ill-formed bytes, cut to `max` characters (uncut without it), never part of one. Nothing else changes.
+function Text.utf8(s, max)
+  local out, n = {}, 0
+  for ch in characters(s) do
+    if max and n >= max then break end
+    n = n + 1
+    out[n] = ch
+  end
+  return table.concat(out)
+end
+
 -- Text.clean(value, max) -> a string safe to show (empty for anything that is not a string).
 function Text.clean(s, max)
   if type(s) ~= "string" then return "" end
   max = max or Text.CAPS.text
   -- Work is bounded by the cap: a character is at most 4 bytes.
   if #s > max * 4 then s = ssub(s, 1, max * 4) end
-  local out, n, i, len = {}, 0, 1, #s
-  while i <= len and n < max do
-    local w = width(s, i)
-    if w == 0 then
-      i = i + 1
-    else
-      local ch = ssub(s, i, i + w - 1)
-      i = i + w
-      if w == 1 then
-        local b = sbyte(ch)
-        if b == 10 or (b >= 32 and b ~= 127) then
-          n = n + 1
-          out[#out + 1] = b == 124 and "||" or ch
-        end
-      elseif not hidden(ch) then
+  local out, n = {}, 0
+  for ch, w in characters(s) do
+    if n >= max then break end
+    if w == 1 then
+      local b = sbyte(ch)
+      if b == 10 or (b >= 32 and b ~= 127) then
         n = n + 1
-        out[#out + 1] = ch
+        out[#out + 1] = b == 124 and "||" or ch
       end
+    elseif not hidden(ch) then
+      n = n + 1
+      out[#out + 1] = ch
     end
   end
   return table.concat(out)

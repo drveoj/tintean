@@ -119,7 +119,8 @@ function Reassembly:sweep()
   end
 end
 
-function Reassembly:feed(sender, chunk, secret)
+-- `target` (nil: one only) is where the chunk came from: a message's chunks must all come from the same one.
+function Reassembly:feed(sender, chunk, secret, target)
   if secret or type(sender) ~= "string" or type(chunk) ~= "string" then
     self:count("secret")
     return nil
@@ -139,7 +140,7 @@ function Reassembly:feed(sender, chunk, secret)
     self:count(why)
     return nil
   end
-  local key = sender .. "\0" .. h.id
+  local key = sender .. "\0" .. h.id .. "\0" .. (target or "")
   if self.done[key] then
     self:count("dup_chunk")
     return nil

@@ -56,8 +56,7 @@ local running
 function Echo.run(args)
   args = (args or ""):lower()
   if running then return line("one is still going.") end
-  local okGuild, inGuild = ns.try(IsInGuild)
-  if not (okGuild and inGuild == true) then return line("you're not in a guild.") end
+  if IsInGuild() ~= true then return line("you're not in a guild.") end
   if not ns.Receive.prefixOk then
     return line("the prefix isn't registered (" .. resultName(ns.Receive.prefixResult) .. ").")
   end
@@ -79,7 +78,7 @@ function Echo.run(args)
   local shut = ns.Gate.reason()
   if shut then return line("not sent: " .. (ns.Gate.NOT_SENT[shut] or ns.Gate.NOT_SENT.unknown)) end
 
-  local R = ns.Reassembly.new({ now = function() return select(2, ns.try(GetTime)) or 0 end })
+  local R = ns.Reassembly.new({ now = function() return GetTime() end })
   local id = chunks[1]:sub(2, 5)
   local finished = false
   local function finish(msg)
@@ -107,14 +106,11 @@ function Echo.run(args)
   running = true
 
   local function wait()
-    local scheduled = ns.try(function()
-      return C_Timer.After(Echo.WAIT, function()
-        local got = 0
-        for _, p in pairs(R.open) do got = got + p.got end
-        finish(got .. " of " .. #chunks .. " came back in " .. Echo.WAIT .. " seconds.")
-      end)
-    end)
-    if not scheduled then finish("sent, but couldn't wait for it to come back.") end
+    C_Timer.After(Echo.WAIT, ns.guarded("Echo wait", function()
+      local got = 0
+      for _, p in pairs(R.open) do got = got + p.got end
+      finish(got .. " of " .. #chunks .. " came back in " .. Echo.WAIT .. " seconds.")
+    end))
   end
   local entry, why = ns.Send.enqueue({
     type = "chg", own = true, chunks = chunks,
@@ -131,13 +127,11 @@ function Echo.run(args)
     return finish(why == "dropped_full" and "not sent: the queue is full." or "not sent: that message can't be sent.")
   end
   -- Held too long (the gate stayed shut): the echo gives up and takes its chunks out of the queue.
-  ns.try(function()
-    return C_Timer.After(Echo.GIVE_UP, function()
-      if finished or entry.sent >= #chunks then return end
-      ns.Send.cancel(entry)
-      finish("it was held too long, so it wasn't sent.")
-    end)
-  end)
+  C_Timer.After(Echo.GIVE_UP, ns.guarded("Echo give up", function()
+    if finished or entry.sent >= #chunks then return end
+    ns.Send.cancel(entry)
+    finish("it was held too long, so it wasn't sent.")
+  end))
 end
 
 ns.registerDebug("echo", Echo.run)

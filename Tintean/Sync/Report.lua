@@ -63,30 +63,28 @@ function Report.build(env, now, me, opts)
   local members, seen, rank0 = Json.array(), {}, false
   local clean = complete and total <= Report.CAP
   for i = 1, count do
-    local ok, name, rank, level, class, online, guid = pcall(env.row, i)
+    local name, rank, level, class, online, guid = ns.collect(env.row, i)
     local good = false
-    if ok then
-      local shown, key = nil, nil
-      if plain(name) then shown, key = cleanName(name, realm) end
-      if shown and not seen[key] and plain(rank) and type(rank) == "number" and rank >= 0 and rank <= 9 and rank == math.floor(rank)
-        and plain(level) and type(level) == "number" and level >= 1 and level <= 255 and level == math.floor(level)
-        and plain(class) and type(class) == "string" and #class <= 32 and class:find("^[%a_]+$") then
-        good = true
-        seen[key] = true
-        local on = null
-        if plain(online) and online == true then
-          on = now
-        elseif plain(online) and online == false then
-          local lok, y, m, d, h = pcall(env.last, i)
-          if lok and plain(y) and (m == nil or plain(m)) and (d == nil or plain(d)) and (h == nil or plain(h)) then
-            on = lastOn(now, y, m, d, h)
-          end
+    local shown, key = nil, nil
+    if plain(name) then shown, key = cleanName(name, realm) end
+    if shown and not seen[key] and plain(rank) and type(rank) == "number" and rank >= 0 and rank <= 9 and rank == math.floor(rank)
+      and plain(level) and type(level) == "number" and level >= 1 and level <= 255 and level == math.floor(level)
+      and plain(class) and type(class) == "string" and #class <= 32 and class:find("^[%a_]+$") then
+      good = true
+      seen[key] = true
+      local on = null
+      if plain(online) and online == true then
+        on = now
+      elseif plain(online) and online == false then
+        local y, m, d, h = ns.collect(env.last, i)
+        if plain(y) and (m == nil or plain(m)) and (d == nil or plain(d)) and (h == nil or plain(h)) then
+          on = lastOn(now, y, m, d, h)
         end
-        local g = null
-        if plain(guid) and type(guid) == "string" and #guid <= 40 and guid:find("^[%w%-]+$") then g = guid end
-        members[#members + 1] = { name = shown, rank = rank, level = level, class = class:lower(), lastOn = on, guid = g }
-        if rank == 0 then rank0 = true end
       end
+      local g = null
+      if plain(guid) and type(guid) == "string" and #guid <= 40 and guid:find("^[%w%-]+$") then g = guid end
+      members[#members + 1] = { name = shown, rank = rank, level = level, class = class:lower(), lastOn = on, guid = g }
+      if rank == 0 then rank0 = true end
     end
     if not good then clean = false end
   end
@@ -111,28 +109,22 @@ function Report.build(env, now, me, opts)
   return { at = now, by = by, whole = whole == true, count = count, members = members }
 end
 
--- The game's own calls, each guarded: a missing or failing one gives nothing, never an error.
+-- The game's own calls. Report.build reads row and last through ns.collect, so a missing or failing one gives nothing.
 function Report.gameEnv()
-  local function call(fn, ...)
-    if type(fn) ~= "function" then return nil end
-    local r = { pcall(fn, ...) }
-    if not r[1] then return nil end
-    return unpack(r, 2, 20)
-  end
   return {
-    total = function() return call(GetNumGuildMembers) end, -- total, online
-    realm = function() return call(GetNormalizedRealmName) end,
+    total = function() return GetNumGuildMembers() end, -- total, online
+    realm = function() return GetNormalizedRealmName() end,
     -- 1 name, 3 rankIndex, 4 level, 9 isOnline, 11 classFileName, 17 guid
     row = function(i)
-      local name, _, rank, level, _, _, _, _, online, _, class, _, _, _, _, _, guid = call(GetGuildRosterInfo, i)
+      if type(GetGuildRosterInfo) ~= "function" then return nil end
+      local name, _, rank, level, _, _, _, _, online, _, class, _, _, _, _, _, guid = GetGuildRosterInfo(i)
       return name, rank, level, class, online, guid
     end,
-    last = function(i) return call(GetGuildRosterLastOnline, i) end,
-    secret = function(v)
-      if type(issecretvalue) ~= "function" then return false end
-      local ok, s = pcall(issecretvalue, v)
-      return ok and s == true
+    last = function(i)
+      if type(GetGuildRosterLastOnline) ~= "function" then return nil end
+      return GetGuildRosterLastOnline(i)
     end,
+    secret = ns.secret,
   }
 end
 
@@ -169,11 +161,6 @@ end
 local state = { readAt = nil, askedAt = nil, waiting = false, deferred = false }
 Report.state = state
 
-local function wall()
-  local ok, t = ns.try(time)
-  return ok and type(t) == "number" and t or 0
-end
-
 -- Reads the roster now (no throttle) into the guild's table. `settled`: the roster is known to be one the game sent after
 -- our request (only then can the report be whole). Returns the report, or nil and a reason.
 function Report.read(env, settled)
@@ -181,10 +168,9 @@ function Report.read(env, settled)
   if not (st and st.db and not st.readOnly and Sync and ns.Receive) then return nil, "off" end
   local g = Sync.guild(true)
   if not g then return nil, "no_guild" end
-  local now = wall()
+  local now = time()
   local mem = Report.memory(g)
-  local ok, rep, why = pcall(Report.build, env or Report.gameEnv(), now, ns.Receive.myName(), { settled = settled == true, held = mem })
-  if not ok then return nil, "error" end
+  local rep, why = Report.build(env or Report.gameEnv(), now, ns.Receive.myName(), { settled = settled == true, held = mem })
   if not rep then return nil, why end
   state.readAt = now
   if Report.better(g.report, rep, mem) then
@@ -196,48 +182,48 @@ function Report.read(env, settled)
   return g.report
 end
 
-local function inCombat() return ns.closed(InCombatLockdown) end
-
 -- Asks the game for a fresh roster, at most every MIN_ASK seconds; the read follows on GUILD_ROSTER_UPDATE, or after WAIT.
 function Report.ask()
-  local now = wall()
+  local now = time()
   if state.askedAt and now - state.askedAt < Report.MIN_ASK then return false end
   if type(C_GuildInfo) ~= "table" or type(C_GuildInfo.GuildRoster) ~= "function" then return false end
-  if type(IsInGuild) == "function" then
-    local ok, inGuild = ns.try(IsInGuild)
-    if ok and not inGuild then return false end
-  end
+  if not IsInGuild() then return false end
   state.askedAt, state.waiting, state.sawUpdate = now, true, false
-  ns.try(C_GuildInfo.GuildRoster)
+  ns.call("roster ask", C_GuildInfo.GuildRoster)
   if C_Timer and C_Timer.After then
-    ns.try(C_Timer.After, Report.WAIT, function()
-      if state.waiting then ns.try(Report.update, true) end
-    end)
+    C_Timer.After(Report.WAIT, ns.guarded("Report wait", function()
+      if state.waiting then Report.update(true) end
+    end))
   end
   return true
 end
 
+-- Whether the roster settled this session for the guild the character is in now (`state.settled` is that guild's key).
+local function settled() return state.settled ~= nil and state.settled == ns.Sync.guildKey() end
+
 -- A read, if one is due: not in combat (it waits for the end of it), and not more often than MIN_READ unless `force`.
 function Report.update(force)
-  if inCombat() then state.deferred = true; return end
-  local now = wall()
+  if InCombatLockdown() then state.deferred = true; return end
+  local now = time()
   if not force and not state.waiting and state.readAt and now - state.readAt < Report.MIN_READ then return end
   -- Only a GUILD_ROSTER_UPDATE seen after our own request makes the roster settled (the handler sets sawUpdate); the
   -- startup update and the WAIT read, even one deferred by combat, do not.
-  if state.sawUpdate then state.settled, state.sawUpdate = true, false end
+  if state.sawUpdate then state.settled, state.sawUpdate = ns.Sync.guildKey(), false end
   state.waiting, state.deferred = false, false
-  Report.read(nil, state.settled == true)
+  Report.read(nil, settled())
 end
 
 -- At PLAYER_LOGOUT, before the export is built: whatever the game holds now, whole only if it settled earlier this session.
 function Report.logout()
-  Report.read(nil, state.settled == true)
+  Report.read(nil, settled())
 end
 
 local function login(n)
-  local ok, name = ns.try(GetGuildInfo, "player")
-  if not (ok and type(name) == "string" and name ~= "") then
-    if n < 15 and C_Timer and C_Timer.After then ns.try(C_Timer.After, 2, function() login(n + 1) end) end
+  local name = GetGuildInfo("player")
+  if not (type(name) == "string" and name ~= "") then
+    if n < 15 and C_Timer and C_Timer.After then
+      C_Timer.After(2, ns.guarded("Report login", function() login(n + 1) end))
+    end
     return
   end
   Report.ask()
@@ -248,23 +234,26 @@ if frame then
   frame:RegisterEvent("PLAYER_LOGIN")
   frame:RegisterEvent("GUILD_ROSTER_UPDATE")
   frame:RegisterEvent("PLAYER_REGEN_ENABLED")
-  frame:SetScript("OnEvent", function(_, event)
+  ns.onEvent(frame, "Report", function(_, event)
     if event == "PLAYER_LOGIN" then
-      ns.try(login, 1)
+      login(1)
     elseif event == "GUILD_ROSTER_UPDATE" then
+      ns.Sync.circle("guild") -- notices a change of guild first, which drops a request made in the old one
       if state.waiting then state.sawUpdate = true end
-      ns.try(Report.update, false)
+      Report.update(false)
     elseif state.deferred then
-      ns.try(Report.update, false)
+      Report.update(false)
     end
   end)
 end
-if C_Timer and C_Timer.NewTicker then ns.try(C_Timer.NewTicker, Report.SLOW, function() ns.try(Report.ask) end) end
+if C_Timer and C_Timer.NewTicker then
+  C_Timer.NewTicker(Report.SLOW, ns.guarded("Report ask", function() Report.ask() end))
+end
 
 -- /tintean check: the report this character holds for its guild.
 local baseCheck = ns.check
 function ns.check()
-  if baseCheck then ns.try(baseCheck) end
+  if baseCheck then baseCheck() end
   for _, l in ipairs(Report.lines()) do ns.out(l) end
 end
 
@@ -278,7 +267,7 @@ function Report.lines()
     if m.lastOn ~= nil and m.lastOn ~= null then offline = offline + 1 end
   end
   return { string.format("%s roster report: whole %s, %d of %d members, %d with a guid, %d with a last-online time, read %ds ago.",
-    ns.tag, r.whole and "yes" or "no", #(r.members or {}), r.count or 0, withGuid, offline, math.max(0, wall() - (r.at or 0))) }
+    ns.tag, r.whole and "yes" or "no", #(r.members or {}), r.count or 0, withGuid, offline, math.max(0, time() - (r.at or 0))) }
 end
 
 return Report

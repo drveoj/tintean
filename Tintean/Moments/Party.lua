@@ -1,7 +1,10 @@
 -- The party moment and the gate for every other (formats/moments/README.md section 1 and 3; decisions.md, 2026-11-15, M23.2).
--- A moment is noted only while the switch is on, only for this character, and only while grouped with at least one guildmate.
--- `Party.build` is pure: the caller passes the game's calls (`env`). Names are never read in combat (a roster change there
--- marks the party dirty and it is read at PLAYER_REGEN_ENABLED); a value `issecretvalue` flags is counted in `unnamed`.
+-- A moment is noted only while the switch is on, only for this character, and only for a circle with a party in effect:
+-- grouped with at least one guildmate (the guild's), or with another character on a group's roster (that group's, while the
+-- group is in no guild; decisions.md, 2026-11-29, "A group is a circle of its own", section 9). Each circle has its own
+-- party, stream and moments. `Party.build` is pure: the caller passes the game's calls (`env`) for one circle. Names are
+-- never read in combat (a roster change there marks the party dirty and it is read at PLAYER_REGEN_ENABLED); a value
+-- `issecretvalue` flags is counted in `unnamed`.
 local _, ns = ...
 ns = ns or {}
 ns.Moments = ns.Moments or {}
@@ -76,12 +79,7 @@ end
 
 local function plain(v) return Clock.plain(v) end
 
-local function call(fn, ...)
-  if type(fn) ~= "function" then return nil end
-  local r = { pcall(fn, ...) }
-  if not r[1] then return nil end
-  return r[2]
-end
+local call = ns.collect
 
 function Party.gameEnv()
   return {
@@ -114,7 +112,8 @@ function Party.gameEnv()
   }
 end
 
-Party.state = { active = nil, sig = nil, dirty = false }
+-- `circles[<circle key>]` is a party in effect: { id, ckey, group, seq, sig, keys, others }, `seq` its `party` moment's.
+Party.state = { circles = {}, dirty = false }
 local state = Party.state
 
 -- Whether anything may be noted: the switch (on unless saved off) and writable saved data.
@@ -123,14 +122,46 @@ function Party.enabled()
   return st and st.db and not st.readOnly and type(st.db.settings) == "table" and st.db.settings.moments ~= false or false
 end
 
--- This guild's key (the CRC of its name, as a string) and this character's roster key, or nil.
-function Party.where()
-  local gname = call(GetGuildInfo, "player")
-  if type(gname) ~= "string" or gname == "" or not (ns.Receive and ns.Inbox) then return nil end
-  local me = ns.Receive.myName()
+-- The circles this character can record for now, each { id, ckey, me, group }: the game guild's first (its id is the CRC
+-- of the guild's name, as a string), then by slug each group that counts (Sync.myGroups) and is in no guild: a group in
+-- a guild gets its nights from the guild's moments.
+function Party.circles()
+  local out = {}
+  local me = ns.Receive and ns.Receive.myName()
   local ckey = me and keyOf(me)
-  if not ckey then return nil end
-  return tostring(ns.Inbox.key(gname)), ckey, me
+  if not ckey then return out end
+  local gname = call(GetGuildInfo, "player")
+  if type(gname) == "string" and gname ~= "" and ns.Inbox then
+    out[1] = { id = tostring(ns.Inbox.key(gname)), ckey = ckey, me = me }
+  end
+  for _, c in ipairs(ns.Sync and ns.Sync.myGroups(ckey) or {}) do
+    if c.g.guild == nil then out[#out + 1] = { id = Store.groupKey(c.slug), ckey = ckey, me = me, group = c.g } end
+  end
+  return out
+end
+
+-- The env `Party.build` takes for a circle: the game's as it is for the guild. For a group, being a guildmate means
+-- nothing, and its live roster records alone say who belongs.
+local function envFor(circle, base)
+  if not circle.group then return base end
+  local env = {}
+  for k, v in pairs(base) do env[k] = v end
+  env.guild = function() return nil end
+  env.roster = function() return ns.Store.rosterKeys(circle.group) end
+  return env
+end
+
+-- Whether any circle has a party in effect.
+function Party.active() return next(state.circles) ~= nil end
+
+-- The parties in effect whose circle still counts, in `Party.circles` order.
+function Party.current()
+  local out = {}
+  if not Party.active() then return out end
+  for _, c in ipairs(Party.circles()) do
+    out[#out + 1] = state.circles[c.id]
+  end
+  return out
 end
 
 -- The place and level a moment carries: map id, zone, subzone, level. Anything secret or missing is nil.
@@ -152,60 +183,89 @@ function Party.snapshot(lvl)
   return s
 end
 
-local function put(kind, what, p, gkey, ckey, snap)
-  if not gkey then gkey, ckey = Party.where() end
-  if not gkey then return nil, "no_guild" end
+-- Stores one moment in a circle's stream (`circle`: { id, ckey }).
+local function put(kind, what, p, circle, snap)
   local at, clock = Clock.now()
   if snap then at, clock = snap.at, snap.clock end
   if not at then return nil, "no_clock" end
   local s = snap or stamp()
-  local ok, seq, why = pcall(Store.note, ns.state.db, gkey, ckey,
+  return Store.note(ns.state.db, circle.id, circle.ckey,
     { at = at, kind = kind, p = p, map = s.map, zone = s.zone, sub = s.sub, lvl = s.lvl, what = what }, clock, ns.state.counters)
-  if not ok then return nil, "error" end
-  return seq, why
 end
 
--- The gate for every moment but the party's own (the events, M23.3b): nothing unless the switch is on and a party with a
--- guildmate is in effect. Returns the seq, or nil and why.
-function Party.note(kind, what, snap)
+-- The gate for every moment but the party's own (the events, M23.3b): nothing unless the switch is on, and then one for
+-- each circle with a party in effect. `what` is a table, or a function of the circle's party giving its table (nil: not
+-- for that circle). `done(circle)` is called for each that took it. Returns the first seq, or nil and why.
+function Party.note(kind, what, snap, done)
   if not Party.enabled() then return nil, "off" end
-  if not state.active then return nil, "alone" end
-  return put(kind, what or {}, state.active, nil, nil, snap)
+  local first, why = nil, "alone"
+  for _, circle in ipairs(Party.current()) do
+    local noted = ns.guard("Party note", function() -- one circle's failure leaves the others theirs
+      local w = what or {}
+      if type(what) == "function" then w = what(circle) end
+      if not w then return end
+      local seq, refused = put(kind, w, circle.seq, circle, snap)
+      if seq then
+        first = first or seq
+        if done then done(circle) end
+      else
+        why = refused
+      end
+    end)
+    if not noted then why = "error" end
+  end
+  if first then return first end
+  return nil, why
 end
 
--- Reads the group and notes a `party` (membership changed) or a `party_end` (the last guildmate left). Never in combat.
-function Party.update(env)
-  if not Party.enabled() then return end
-  if ns.closed(InCombatLockdown) then state.dirty = true; return end
-  state.dirty = false
-  local gkey, _, me = Party.where()
-  if not gkey then
-    -- Left the guild or the game gives no name: the party in effect ends, under the keys it was noted with.
-    if state.active then
-      put("party_end", {}, state.active, state.gkey, state.ckey)
-      state.active, state.sig = nil, nil
-    end
-    return
-  end
-  local p = Party.build(env or Party.gameEnv(), me)
+local function finish(party)
+  state.circles[party.id] = nil -- first: a party_end that fails must not be tried at every later read
+  put("party_end", {}, party.seq, party)
+end
+
+-- One circle's read of the group: notes a `party` (membership changed) or a `party_end` (its last other member left).
+-- True when a `party` was noted.
+local function read(circle, base)
+  local was = state.circles[circle.id]
+  local p = Party.build(envFor(circle, base), circle.me)
   if not p then
-    if state.active then
-      put("party_end", {}, state.active)
-      state.active, state.sig = nil, nil
-    end
-    return
+    if was then finish(was) end
+    return false
   end
   local sig = table.concat(p.keys, "|") .. "#" .. table.concat(p.others, "|") .. "#" .. p.unnamed .. (p.raid and "r" or "")
-  if state.active and sig == state.sig then return end
+  if was and sig == was.sig then return false end
   local what = { keys = p.keys, others = Json.array(), unnamed = p.unnamed, raid = p.raid }
   for _, o in ipairs(p.others) do what.others[#what.others + 1] = o end
-  local seq = put("party", what)
-  if seq then
-    state.active, state.sig, state.keys = seq, sig, p.keys
-    state.gkey, state.ckey = gkey, select(2, Party.where())
-    local Events = ns.Moments.Events
-    if Events and Events.noteDungeon then ns.try(Events.noteDungeon) end
+  local seq = put("party", what, nil, circle)
+  if not seq then return false end
+  state.circles[circle.id] = { id = circle.id, ckey = circle.ckey, group = circle.group ~= nil, seq = seq, sig = sig,
+    keys = p.keys, others = p.others }
+  return true
+end
+
+-- Reads the game's group once for each circle. Never in combat.
+function Party.update(env)
+  if not Party.enabled() then return end
+  if InCombatLockdown() ~= false then state.dirty = true; return end
+  state.dirty = false
+  local circles, counts = Party.circles(), {}
+  for _, c in ipairs(circles) do counts[c.id] = true end
+  for id, party in pairs(state.circles) do
+    if not counts[id] then
+      -- Left the guild or the game gives no name: the guild's party ends, under the keys it was noted with. A group that
+      -- no longer counts gets nothing more, not even that.
+      if party.group then state.circles[id] = nil else ns.guard("Party finish", finish, party) end
+    end
   end
+  local started = false
+  for _, c in ipairs(circles) do
+    env = env or Party.gameEnv()
+    ns.guard("Party read", function()
+      if read(c, env) then started = true end
+    end)
+  end
+  local Events = ns.Moments.Events
+  if started and Events then Events.noteDungeon() end
 end
 
 -- The switch pressed off: held moments go and nothing more is noted. Pressed on: the group is read at once.
@@ -214,9 +274,9 @@ function Party.switched(on)
   if not (st and st.db) then return end
   if not on then
     Store.clear(st.db)
-    state.active, state.sig, state.dirty = nil, nil, false
+    state.circles, state.dirty = {}, false
   else
-    ns.try(Party.update)
+    Party.update()
   end
 end
 
@@ -227,28 +287,28 @@ function Party.later()
   if state.pending then return end
   if type(C_Timer) == "table" and type(C_Timer.After) == "function" then
     state.pending = true
-    local ok = ns.try(C_Timer.After, Party.DELAY, function()
+    C_Timer.After(Party.DELAY, ns.guarded("Party later", function()
       state.pending = false
-      ns.try(Party.update)
-    end)
-    if not ok then state.pending = false; ns.try(Party.update) end
+      Party.update()
+    end))
   else
-    ns.try(Party.update)
+    Party.update()
   end
 end
 
 local frame = type(CreateFrame) == "function" and CreateFrame("Frame") or nil
 if frame then
-  -- Each on its own, so a client without one still gets the others.
   for _, e in ipairs({ "PLAYER_LOGIN", "GROUP_ROSTER_UPDATE", "PLAYER_ENTERING_WORLD", "PLAYER_REGEN_ENABLED" }) do
-    pcall(frame.RegisterEvent, frame, e)
+    frame:RegisterEvent(e)
   end
-  frame:SetScript("OnEvent", function(_, event)
+  ns.onEvent(frame, "Party", function(_, event)
     if event == "PLAYER_LOGIN" then
-      if ns.state and ns.state.db then ns.try(Store.prune, ns.state.db, Clock.now() or 0, ns.state.counters) end
-      ns.try(Party.update)
+      if ns.state and ns.state.db then -- the party is read even if the prune fails
+        ns.guard("Party prune", Store.prune, ns.state.db, Clock.now() or 0, ns.state.counters)
+      end
+      Party.update()
     elseif event == "PLAYER_REGEN_ENABLED" then
-      if state.dirty then ns.try(Party.update) end
+      if state.dirty then Party.update() end
     else
       Party.later()
     end
@@ -282,7 +342,7 @@ end
 
 local baseCheck = ns.check
 function ns.check()
-  if baseCheck then ns.try(baseCheck) end
+  if baseCheck then baseCheck() end
   for _, l in ipairs(Party.lines()) do ns.out(l) end
 end
 

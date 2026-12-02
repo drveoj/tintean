@@ -1,197 +1,166 @@
--- Copy and paste, drawn from UI.Paste (the model): a sheet laid over the Events panel (as Settings is), reached from
--- Settings and /tintean paste, never a tab. Two single-line boxes: what goes to the website (read-only, selected for Ctrl+C)
--- and what comes from it (Ctrl+V, then Import). Sheet: docs/mockups/addon/Paste.html.
+-- Copy and paste (docs/mockups/addon/Paste.html), drawn on the kit from UI.Paste (the model): a sheet over the window,
+-- reached from Settings and /tintean paste, never a tab. A panel for what comes from the website (Ctrl+V, then Enter or
+-- Import, which is in the foot bar with the line that says what happened) and one for each string that goes to it (the
+-- guild's and each group's; selected for Ctrl+C). What was pasted and not imported stays in its box (Q244).
 local _, ns = ...
 ns = ns or {}
 
 local UI = ns.UI
-local Frame, P, ET = UI.Frame, UI.Paste, UI.EventsTab
+local Frame, Kit, P = UI.Frame, UI.Kit, UI.Paste
 local C = UI.COLORS
-local try, call, color = function(...) return ns.try(...) end, Frame.call, Frame.color
-local K = ET.kit
 
 local T = {}
 UI.PasteTab = T
 
-local X, W = 16, 606
-local cv = { pools = {} }
-local boxes = {}
-local out, result, open -- the outgoing string; { ok, line } after Import; whether the sheet is up
+local W = Frame.CONTENT
+local PAD_X, PAD_Y, FIELD_GAP = 14, 12, 8
+local WIDE = W - 2 * PAD_X
+local FROM_H, COPY_H, STRING_GAP = 72, 96, 8
 
-local render
-
-local function hideBoxes()
-  for _, b in pairs(boxes) do
-    call(b, "ClearFocus")
-    call(b, "Hide")
-  end
-end
+local view -- the widgets, once made
 
 local function close()
-  open, result = false, nil
-  hideBoxes()
-  call(cv.scroll, "Hide")
+  Kit.blurField()
+  view.form.sheet:Close()
 end
 
--- A box of one line; `fixed` (the outgoing string) puts the text back and selects it again after any edit.
-local function box(key, fixed)
-  if boxes[key] then return boxes[key] end
-  local ok, eb = try(CreateFrame, "EditBox", nil, cv.child)
-  if not ok or type(eb) ~= "table" then return nil end
-  local _, locale = try(GetLocale)
-  local path = UI.ownFont("body", locale)
-  if not (path and select(2, call(eb, "SetFont", path, 12, ""))) then call(eb, "SetFont", STANDARD_TEXT_FONT, 12, "") end
-  call(eb, "SetAutoFocus", false)
-  call(eb, "SetMaxLetters", ns.Pack.MAX_CHARS + 1024) -- more than the codec reads: a longer paste is cut and refused as cut off
-  call(eb, "SetTextInsets", 8, 8, 0, 0)
-  call(eb, "SetTextColor", color(C.ink))
-  call(Frame.fill(eb, C.lineStrong, "BACKGROUND"), "SetAllPoints")
-  local inner = Frame.fill(eb, C.ground, "BACKGROUND")
-  call(inner, "SetPoint", "TOPLEFT", 1, -1)
-  call(inner, "SetPoint", "BOTTOMRIGHT", -1, 1)
-  call(inner, "SetDrawLayer", "BACKGROUND", 1)
-  call(eb, "SetScript", "OnEscapePressed", function(self) call(self, "ClearFocus") end)
-  if fixed then
-    call(eb, "SetScript", "OnTextChanged", function(self, byUser)
-      if byUser and not boxes.busy and out and out.text then
-        boxes.busy = true
-        call(self, "SetText", out.text)
-        call(self, "HighlightText")
-        boxes.busy = false
-      end
-    end)
-    call(eb, "SetScript", "OnEditFocusGained", function(self) call(self, "HighlightText") end)
-  end
-  boxes[key] = eb
-  return eb
+---------------------------------------------------------------------------------------------- the panels
+
+-- A panel of words, with the field under them where it has one.
+local function makePanel(parent)
+  local panel = Kit.surface(parent, C.lineStrong)
+  panel:SetWidth(W)
+  panel.words = Kit.text(panel, { size = 13, width = WIDE })
+  panel.words:SetPoint("TOPLEFT", panel, "TOPLEFT", PAD_X, -PAD_Y)
+  return panel
 end
 
-local function put(key, x, y, w, value, fixed)
-  local eb = box(key, fixed)
-  if not eb then return end
-  call(eb, "ClearAllPoints")
-  call(eb, "SetPoint", "TOPLEFT", cv.child, "TOPLEFT", x, -y)
-  call(eb, "SetSize", w, 28)
-  if cv.reset then
-    boxes.busy = true
-    call(eb, "SetText", value or "")
-    boxes.busy = false
+-- Writes `words`, puts `field` (if given) under them, and answers the height the panel then has.
+local function fillPanel(panel, words, field)
+  panel.words:SetLabel(words)
+  local y = PAD_Y + panel.words:GetHeight()
+  if field then
+    field:ClearAllPoints()
+    field:SetPoint("TOPLEFT", panel, "TOPLEFT", PAD_X, -(y + FIELD_GAP))
+    y = y + FIELD_GAP + field:GetHeight()
   end
-  call(eb, "Show")
+  y = y + PAD_Y
+  panel:SetHeight(y)
+  return y
+end
+
+-- One string for the website. Its field is made with the first string the panel has to hold.
+local function showString(panel, o)
+  if o.text and not panel.field then
+    panel.field = Kit.copyField(panel, { multi = true, width = WIDE, height = COPY_H, size = 12 })
+  end
+  if panel.field then panel.field:SetShown(o.text ~= nil) end
+  if o.text then panel.field:SetCopy(o.text) end
+  return fillPanel(panel, o.line, o.text and panel.field or nil)
+end
+
+---------------------------------------------------------------------------------------------- drawing
+
+-- What there is to send now.
+local function gather()
+  local env = Frame.env()
+  return P.outgoingAll(env.guild and ns.Sync.slug() or nil, env.guild, ns.state and ns.state.db, env.now)
+end
+
+-- The whole sheet from what is held now. The website's box is left as it is.
+local function draw()
+  view.from.rowH = fillPanel(view.from, P.TEXT.fromHelp, view.box)
+  local list, y = view.strings, 0
+  local fields = { view.box }
+  view.fields = fields
+  list.pool:Begin()
+  for i, o in ipairs(gather()) do
+    if i > 1 then y = y + STRING_GAP end
+    local panel = list.pool:Get(o.key)
+    panel:ClearAllPoints()
+    panel:SetPoint("TOPLEFT", list, "TOPLEFT", 0, -y)
+    y = y + showString(panel, o)
+    if o.text then fields[#fields + 1] = panel.field end
+  end
+  list.pool:End()
+  list.rowH = y
+  list:SetHeight(y)
+  Kit.tabOrder(fields)
+  view.form:Layout()
 end
 
 ---------------------------------------------------------------------------------------------- the action
 
 local function context()
   local env = Frame.env()
-  local _, slug = try(function() return ns.Sync.slug() end)
-  local _, me = try(ns.Receive.myName)
   local st = ns.state
-  return { db = st and st.db, readOnly = st and st.readOnly, slug = slug, guildName = env.guildName,
-    character = type(me) == "string" and me or nil, now = env.now, boss = env.boss, counters = st and st.counters,
-    date = env.date }
+  return { db = st and st.db, readOnly = st and st.readOnly, slug = ns.Sync.slug(), guildName = env.guildName,
+    character = ns.Receive.myName(), now = env.now, boss = env.boss, counters = st and st.counters, date = env.date }
 end
 
 local function doImport()
-  local _, s = call(boxes.from, "GetText")
-  local ok, good, line = try(P.import, s, context())
-  result = ok and { ok = good, line = line } or { ok = false, line = P.TEXT.unreadable }
+  local good, line
+  -- guarded on its own, so that the sheet still says something. What was pasted is only cleared by an import that went.
+  if not ns.guard("paste import", function() good, line = P.import(view.box:Value(), context()) end) then
+    good, line = false, P.TEXT.unreadable
+  end
   if good then
-    call(boxes.from, "SetText", "")
-    call(boxes.from, "ClearFocus")
-    ns.Sync.touch()
+    view.box:SetValue("")
+    view.box:Blur()
+    -- a pasted group counts at once: its channel, and what waited on its roster
+    ns.guard("paste groups changed", ns.Inbox.groupsChanged)
     Frame.refresh(true)
-    local env = Frame.env()
-    out = P.outgoing(ns.Sync.slug(), env.guild, ns.state and ns.state.db, env.now)
-    cv.reset = true
+    view.form:Draw(draw)
   end
-  render()
+  view.form:SetError(line, good and C.moss or nil)
 end
 
----------------------------------------------------------------------------------------------- drawing
+---------------------------------------------------------------------------------------------- the widgets
 
-local function draw()
-  local y = 8
-  K.button(X, y, 76, 22, UI.Settings.TEXT.back, close, { size = 13, align = "left" })
-  K.chevron(X + 4, y + 11, -1, C.moss)
-  y = K.heading(P.TEXT.title, nil, y + 30)
-
-  local top = y
-  K.text(P.TEXT.from, X + 14, y + 10, { size = 14, color = C.title })
-  y = y + 34 + K.text(P.TEXT.fromHelp, X + 14, y + 34, { size = 13, color = C.body, width = W - 28 })
-  put("from", X + 14, y + 8, W - 28 - 96)
-  K.button(X + W - 14 - 88, y + 8, 88, 28, P.TEXT.import, doImport, { bg = C.sea, ink = C.title, size = 13 })
-  y = y + 44
-  if result then
-    y = y + K.text(result.line, X + 14, y, { size = 13, color = result.ok and C.moss or C.flame, width = W - 28 }) + 8
+local function make()
+  local form = Kit.form(Frame.frame, { where = "draw Paste", width = W, close = close, submit = doImport })
+  view = { form = form }
+  local body = form.body
+  local function heading(words)
+    local h = form:Add(Kit.heading(body, W))
+    h:SetLabel(words)
   end
-  K.panel(X, top, W, y - top)
+  heading(P.TEXT.from)
+  view.from = form:Add(makePanel(body))
+  view.box = Kit.field(view.from, { multi = true, enterSubmits = true, onEnter = doImport, width = WIDE,
+    height = FROM_H, size = 12,
+    maxLetters = ns.Pack.MAX_CHARS + 1024 }) -- more than the codec reads: a longer paste is cut and refused as cut off
+  heading(P.TEXT.forSite)
+  view.strings = form:Add(CreateFrame("Frame", nil, body))
+  view.strings:SetWidth(W)
+  view.strings.pool = Kit.pool(function() return makePanel(view.strings) end)
+  form:Add(Kit.text(body, { text = P.TEXT.app, size = 12, color = C.muted, width = W }))
+  form.primary:SetLabel(P.TEXT.import)
 
-  y = K.heading(P.TEXT.forSite, nil, y + 14)
-  top = y
-  y = y + 10 + K.text(out.line, X + 14, y + 10, { size = 13, color = C.body, width = W - 28 })
-  if out.text then
-    put("out", X + 14, y + 8, W - 28, out.text, true)
-    y = y + 44
-  else
-    call(boxes.out, "Hide")
-    y = y + 12
-  end
-  K.panel(X, top, W, y - top)
-  return y + 12 + K.text(P.TEXT.app, X, y + 12, { size = 12, color = C.muted, width = W }) + 8
-end
-
-function render()
-  if not cv.child or not open then return end
-  local _, seen = call(cv.child, "IsVisible")
-  if seen == false then return end
-  ET.canvas(cv, function()
-    K.begin()
-    local y
-    local ok = try(function() y = draw() end)
-    cv.reset = false
-    K.finish(ok and y or 8)
+  -- A sheet left open while the window was shut: what there is to send may have changed since, and the line is old.
+  local root = form.sheet.frame
+  ns.setScript(root, "OnHide", "hide Paste", function()
+    view.away = root:IsShown() -- still "shown" when it is the window that was hidden
+  end)
+  ns.setScript(root, "OnShow", "show Paste", function()
+    if not view.away then return end
+    view.away = false
+    form:SetError(nil)
+    form:Draw(draw)
   end)
 end
 
--- Opens the sheet over the Events panel, the website's copy box empty and what is held for the site selected.
+-- Opens the sheet, what is held for the site selected; the website's box holds what was left in it.
 function T.open()
-  if not cv.child then return false end
-  local env = Frame.env()
-  open, result = true, nil
-  out = P.outgoing(env.guild and ns.Sync.slug() or nil, env.guild, ns.state and ns.state.db, env.now)
-  cv.reset = true
-  call(cv.scroll, "SetVerticalScroll", 0)
-  call(cv.scroll, "Show")
-  render()
-  if out.text then
-    call(boxes.out, "SetFocus")
-    call(boxes.out, "HighlightText")
-  end
+  if not Frame.frame then return false end
+  if not view then make() end
+  local form = view.form
+  view.away = false -- it is drawn below
+  form:Open({ title = P.TEXT.title, backLabel = UI.Settings.TEXT.back, back = true })
+  form:SetError(nil)
+  if form:Draw(draw) and view.fields[2] then view.fields[2]:Focus() end
   return true
 end
-
-function T.build()
-  local tab = Frame.tabs.events
-  if not tab or not tab.panel or cv.child then return end
-  local ok, sf = try(CreateFrame, "ScrollFrame", nil, Frame.frame)
-  if not ok or type(sf) ~= "table" then return end
-  call(sf, "SetPoint", "TOPLEFT", tab.panel, "TOPLEFT", 0, -4)
-  call(sf, "SetPoint", "BOTTOMRIGHT", tab.panel, "BOTTOMRIGHT", 0, 0)
-  call(sf, "SetFrameLevel", 40)
-  local ok2, child = try(CreateFrame, "Frame", nil, sf)
-  if not ok2 or type(child) ~= "table" then return end
-  call(child, "SetSize", Frame.W - 2, 400)
-  call(Frame.fill(sf, C.ground, "BACKGROUND"), "SetAllPoints") -- hides the tab under the sheet
-  call(sf, "SetScrollChild", child)
-  call(sf, "EnableMouse", true)
-  call(sf, "SetScript", "OnHide", function() open = false; hideBoxes(); call(sf, "Hide") end)
-  call(sf, "Hide")
-  cv.scroll, cv.child = sf, child
-end
-ET.hooks.built = (function(prior)
-  return function() if prior then try(prior) end; T.build() end
-end)(ET.hooks.built)
 
 -- /tintean paste and the Settings button: the window opens (on the tab it was on) and the sheet goes over it.
 P.open = function()

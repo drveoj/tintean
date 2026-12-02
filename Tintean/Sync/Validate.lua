@@ -187,6 +187,20 @@ end
 
 local function bad(field) return nil, field end
 
+-- A place's fixed name.
+local function isSlug(v) return type(v) == "string" and #v <= 64 and sfind(v, "^[a-z0-9%-]+$") ~= nil end
+
+-- A change's place: a slug (the place's fixed name), a ref or both, each well formed; anything else it carries
+-- (name) is dropped. Nil when it isn't one.
+local function placeOf(p)
+  if not isObj(p) then return nil end
+  local slug, ref = p.slug, p.ref
+  if slug == nil and ref == nil then return nil end
+  if slug ~= nil and not isSlug(slug) then return nil end
+  if ref ~= nil and not isUuid(ref) then return nil end
+  return Json.object({ slug = slug, ref = ref })
+end
+
 local function eventBody(b, create, now)
   local out = {}
   if create then
@@ -245,9 +259,10 @@ local function eventBody(b, create, now)
     out.cancelled = b.cancelled
   end
   if has(b, "place") then
-    local p = b.place
-    if p ~= null and not (isObj(p) and isUuid(p.ref)) then return bad("body.place") end
-    out.place = p == null and null or Json.object({ ref = p.ref })
+    local p = null
+    if b.place ~= null then p = placeOf(b.place) end
+    if not p then return bad("body.place") end
+    out.place = p
   end
   -- A group's event is made on the web, never in game.
   if has(b, "group") and b.group ~= null then return bad("body.group") end
@@ -446,5 +461,5 @@ function Validate.check(raw, now)
 end
 
 -- The checks above, for the inbox reader's server-record shapes (Sync/Inbox.lua).
-Validate.is = { uuid = isUuid, rosterKey = isRosterKey, cid = isCid, warningRef = isWarningRef, obj = isObj, array = isArray, int = isInt, sec = isSec }
+Validate.is = { uuid = isUuid, slug = isSlug, rosterKey = isRosterKey, cid = isCid, warningRef = isWarningRef, obj = isObj, array = isArray, int = isInt, sec = isSec }
 Validate.text, Validate.len, Validate.hasControl = text, len, hasControl

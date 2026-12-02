@@ -1,13 +1,14 @@
 -- The moment store (formats/moments/README.md sections 2, 3 and 6; game.md section 11): what this account has noted and
--- not yet had acknowledged, in `db.moments[<guild key>][<roster key>] = { stream, seq, list, zones, flown, copied, dropped,
--- clock }`. Pure: callers pass the table and the clock. Nothing here reads the game.
+-- not yet had acknowledged, in `db.moments[<circle key>][<roster key>] = { stream, seq, list, zones, flown, copied, dropped,
+-- clock }`; a circle key is a guild's key or `Store.groupKey(slug)`. Pure: callers pass the table and the clock. Nothing
+-- here reads the game.
 -- Saved tables never hold Json.null (only `db.guilds` is frozen at logout): a missing map, zone or sub is nil here and
 -- becomes null in Store.batch.
 local _, ns = ...
 ns = ns or {}
 ns.Moments = ns.Moments or {}
 
-local Json, Ids = ns.Json, ns.Ids
+local Json, Streams = ns.Json, ns.Streams
 local null = Json.null
 
 local Store = {}
@@ -21,16 +22,16 @@ Store.NIGHT_SOFT = 250     -- past this only the plot kinds are noted
 Store.CHAR_CAP = 1500
 Store.ACCOUNT_CAP = 4000
 Store.ZONES_CAP = 3000
-Store.MAX_SEQ = 2147483647
 
 Store.PLOT = {
   party = true, party_end = true, dungeon = true, dungeon_left = true, boss_pull = true, boss_kill = true,
   boss_wipe = true, level = true, death = true, revive = true, res = true, achievement = true, quest_done = true,
 }
 
-local function bump(counters, name, n)
-  if counters then counters[name] = (counters[name] or 0) + (n or 1) end
-end
+local bump = Streams.bump
+
+-- A group's key in `db.moments`. A guild's is digits, so the two never clash.
+function Store.groupKey(slug) return "g:" .. slug end
 
 -- A name or place as the batch carries it: no |-codes, no control characters, at most `max` bytes cut on a character
 -- boundary; nil when nothing is left or it is not a string.
@@ -49,31 +50,9 @@ function Store.text(s, max)
   return s
 end
 
-local function isEntry(e)
-  return type(e) == "table" and type(e.stream) == "string" and #e.stream == 16 and type(e.seq) == "number"
-    and type(e.list) == "table"
-end
-
 -- The moments table for a guild and character; with `create`, made when missing.
 function Store.entry(db, gkey, ckey, create)
-  if type(db.moments) ~= "table" then
-    if not create then return nil end
-    db.moments = {}
-  end
-  gkey = tostring(gkey)
-  local g = db.moments[gkey]
-  if type(g) ~= "table" then
-    if not create then return nil end
-    g = {}
-    db.moments[gkey] = g
-  end
-  local e = g[ckey]
-  if not isEntry(e) then
-    if not create then return nil end
-    e = { stream = Ids.cid(), seq = 0, list = {}, zones = {}, flown = false, copied = {}, dropped = 0, clock = "server" }
-    g[ckey] = e
-  end
-  return e
+  return Streams.entry(db, "moments", gkey, ckey, create and { zones = {}, flown = false, copied = {} })
 end
 
 -- The local nights of a list, as { from, to } index spans: a `party` 60 minutes or more after the previous moment begins one.
@@ -91,11 +70,10 @@ function Store.nights(list)
 end
 
 local function dropSpan(e, span, counters)
-  local n = span.to - span.from + 1
-  for _ = 1, n do table.remove(e.list, span.from) end
-  e.dropped = (e.dropped or 0) + n
-  bump(counters, "moments_dropped", n)
+  Streams.drop(e, span.from, span.to - span.from + 1, counters, "moments_dropped")
 end
+
+local function notParty(m) return m.kind ~= "party" end
 
 -- A plain copy (no metatables).
 function Store.copy(v)
@@ -161,10 +139,9 @@ function Store.note(db, gkey, ckey, m, clock, counters)
     return nil, "bad"
   end
   local e = Store.entry(db, gkey, ckey, true)
-  if e.seq >= Store.MAX_SEQ then return nil, "seq" end
-  local list = e.list
-  local spans = Store.nights(list)
-  local last, count = list[#list], 0
+  if e.seq >= Streams.MAX_SEQ then return nil, "seq" end
+  local spans = Store.nights(e.list)
+  local last, count = e.list[#e.list], 0
   local fresh = m.kind == "party" and (not last or m.at - last.at >= Store.GAP)
   if not fresh and #spans > 0 then count = spans[#spans].to - spans[#spans].from + 1 end
   local why = (count >= Store.NIGHT_CAP and "night_full") or (count >= Store.NIGHT_SOFT and not Store.PLOT[m.kind] and "night_soft") or nil
@@ -173,33 +150,30 @@ function Store.note(db, gkey, ckey, m, clock, counters)
     bump(counters, "moments_refused")
     return nil, why
   end
-  e.seq = e.seq + 1
-  if #list == 0 then e.clock = clock or "server" elseif e.clock ~= clock then e.clock = "local" end
-  list[#list + 1] = { seq = e.seq, at = m.at, kind = m.kind, p = m.kind == "party" and e.seq or m.p,
+  local item = { at = m.at, kind = m.kind, p = m.p,
     map = type(m.map) == "number" and m.map or nil, zone = Store.text(m.zone), sub = Store.text(m.sub), lvl = m.lvl, what = what }
+  local seq = Streams.push(e, item, clock)
+  if m.kind == "party" then item.p = seq end
   Store.enforce(db, counters)
-  return e.seq
+  return seq
 end
 
 -- Every held moment of every stream: the oldest local night goes first over a cap (per character, then per account),
--- and it is counted.
+-- and it is counted. Over the account's cap with no stream holding a second night, the oldest moments go one at a time,
+-- a `party` (what the others point at) only when nothing else is left.
 function Store.enforce(db, counters)
   local total, entries = 0, {}
-  for _, g in pairs(type(db.moments) == "table" and db.moments or {}) do
-    for _, e in pairs(type(g) == "table" and g or {}) do
-      if isEntry(e) then
-        if #e.list > Store.CHAR_CAP then
-          local spans = Store.nights(e.list)
-          while #e.list > Store.CHAR_CAP and #spans > 1 do
-            dropSpan(e, spans[1], counters)
-            spans = Store.nights(e.list)
-          end
-        end
-        total = total + #e.list
-        entries[#entries + 1] = e
+  Streams.each(db.moments, function(e)
+    if #e.list > Store.CHAR_CAP then
+      local spans = Store.nights(e.list)
+      while #e.list > Store.CHAR_CAP and #spans > 1 do
+        dropSpan(e, spans[1], counters)
+        spans = Store.nights(e.list)
       end
     end
-  end
+    total = total + #e.list
+    entries[#entries + 1] = e
+  end)
   while total > Store.ACCOUNT_CAP do
     local oldest, at, span
     for _, e in ipairs(entries) do
@@ -210,32 +184,18 @@ function Store.enforce(db, counters)
     total = total - (span.to - span.from + 1)
     dropSpan(oldest, span, counters)
   end
+  while total > Store.ACCOUNT_CAP do
+    local from, i = Streams.oldest(entries, notParty)
+    if not from then from, i = Streams.oldest(entries) end
+    total = total - 1
+    dropSpan(from, { from = i, to = i }, counters)
+  end
 end
 
 -- `acks` as the inbox and the web snapshot give them: { { stream, acked }, ... }. Drops seq <= acked from the stream
 -- it names. Returns how many moments went.
 function Store.ack(db, acks, counters)
-  local n = 0
-  if type(acks) ~= "table" or type(db.moments) ~= "table" then return 0 end
-  for _, a in ipairs(acks) do
-    local acked = type(a) == "table" and type(a.acked) == "number" and a.acked
-    -- Not finite, negative, or above any seq this stream issued: ignored (a seq above ours was never ours to drop).
-    if type(a) == "table" and type(a.stream) == "string" and acked and acked == acked and acked >= 0
-        and acked < math.huge then
-      acked = math.floor(acked)
-      for _, g in pairs(db.moments) do
-        for _, e in pairs(type(g) == "table" and g or {}) do
-          if isEntry(e) and e.stream == a.stream and acked <= e.seq then
-            local keep = {}
-            for _, m in ipairs(e.list) do
-              if m.seq > acked then keep[#keep + 1] = m else n = n + 1 end
-            end
-            e.list = keep
-          end
-        end
-      end
-    end
-  end
+  local n = Streams.ack(db.moments, acks)
   bump(counters, "moments_acked", n)
   return n
 end
@@ -244,41 +204,28 @@ end
 function Store.prune(db, now, counters)
   if type(db.settings) == "table" and db.settings.moments == false then db.moments = {}; return end
   if type(db.moments) ~= "table" then db.moments = {}; return end
-  for gk, g in pairs(db.moments) do
-    if type(g) ~= "table" then
-      db.moments[gk] = nil
-    else
-      for ck, e in pairs(g) do
-        if not isEntry(e) then
-          g[ck] = nil
-          bump(counters, "moments_damaged")
-        else
-          local keep = {}
-          for _, m in ipairs(e.list) do
-            if type(m) == "table" and type(m.at) == "number" and type(m.seq) == "number" then
-              if m.at >= now - Store.KEEP then keep[#keep + 1] = m else e.dropped = (e.dropped or 0) + 1 end
-            end
-          end
-          e.list = keep
-          if type(e.zones) ~= "table" then e.zones = {} end
-          if type(e.copied) ~= "table" then e.copied = {} end
-          for first in pairs(e.copied) do -- a mark for a night that has gone
-            if type(first) ~= "number" or not e.list[1] or first < e.list[1].seq then e.copied[first] = nil end
-          end
-          local n = 0
-          for k in pairs(e.zones) do
-            n = n + 1
-            if n > Store.ZONES_CAP then e.zones[k] = nil end
-          end
-        end
-      end
+  Streams.prune(db.moments, now - Store.KEEP, counters, { damaged = "moments_damaged", each = function(e)
+    if type(e.zones) ~= "table" then e.zones = {} end
+    if type(e.copied) ~= "table" then e.copied = {} end
+    for first in pairs(e.copied) do -- a mark for a night that has gone
+      if type(first) ~= "number" or not e.list[1] or first < e.list[1].seq then e.copied[first] = nil end
     end
-  end
+    local n = 0
+    for k in pairs(e.zones) do
+      n = n + 1
+      if n > Store.ZONES_CAP then e.zones[k] = nil end
+    end
+  end })
   Store.enforce(db, counters)
 end
 
 -- Turning the switch off: nothing held stays.
 function Store.clear(db) db.moments = {} end
+
+-- A group the app's list has dropped: what is held for it goes, so a later group given the same slug never gets it.
+function Store.dropGroup(db, slug)
+  if type(db.moments) == "table" then db.moments[Store.groupKey(slug)] = nil end
+end
 
 -- `what` fields the format says are null when the game gave nothing (saved data holds nil).
 Store.NULLABLE = { quest_accepted = { "line" }, quest_done = { "line" }, bg = { "result" }, res = { "from", "to", "other" } }
@@ -303,22 +250,12 @@ function Store.batch(e, ckey, opts)
     list[#list + 1] = { seq = m.seq, at = m.at, kind = m.kind, p = m.p, map = m.map or null, zone = m.zone or null,
       sub = m.sub or null, lvl = m.lvl, what = what }
   end
-  return { v = 1, stream = e.stream, char = ckey, clock = e.clock or "server", from = e.list[1] and e.list[1].seq or e.seq + 1,
-    more = opts and opts.more or 0, dropped = e.dropped or 0, list = list }
+  local batch = Streams.batch(e, ckey, list)
+  batch.more = opts and opts.more or 0
+  return batch
 end
 
 -- Totals for /tintean check: streams, held, dropped, and the clocks in use.
-function Store.summary(db)
-  local s = { streams = 0, held = 0, dropped = 0, clocks = {} }
-  for _, g in pairs(type(db.moments) == "table" and db.moments or {}) do
-    for _, e in pairs(type(g) == "table" and g or {}) do
-      if isEntry(e) then
-        s.streams, s.held, s.dropped = s.streams + 1, s.held + #e.list, s.dropped + (e.dropped or 0)
-        s.clocks[e.clock or "server"] = true
-      end
-    end
-  end
-  return s
-end
+function Store.summary(db) return Streams.summary(db.moments) end
 
 return Store

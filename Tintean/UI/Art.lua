@@ -14,7 +14,7 @@ Art.PLACES = { file = "places", w = 256, h = 512, cell = 48, perRow = 5 }
 Art.SCENES = { file = "scenes", w = 256, h = 128, cellW = 128, cellH = 64 }
 Art.UI = { file = "ui", w = 128, h = 64 }
 
--- Place cells, row by row, five to a row: index (0-based) is the position. Keys are the place slugs the app uses.
+-- Place cells, row by row, five to a row: index (0-based) is the position. Keys are the paintings' (an entry's `art`).
 Art.PLACE_SLUGS = {
   "ragefire", "wailing-caverns", "deadmines", "shadowfang", "blackfathom",
   "stockade", "gnomeregan", "razorfen-kraul", "scarlet-monastery", "razorfen-downs",
@@ -28,30 +28,11 @@ Art.NO_PLACE = "campfire" -- the cell drawn for a place with no painting, and fo
 local placeCell = {}
 for i, slug in ipairs(Art.PLACE_SLUGS) do placeCell[slug] = i - 1 end
 
--- The place names an event carries (formats/README.md: place = { ref, name }), in the same order as PLACE_SLUGS
--- (no name for the campfire). An event's `ref` is a random id the server made for the content row, so it says nothing
--- about which painting to draw; the name is the only key on the wire.
-local PLACE_NAMES = {
-  "Ragefire Chasm", "Wailing Caverns", "The Deadmines", "Shadowfang Keep", "Blackfathom Deeps",
-  "The Stockade", "Gnomeregan", "Razorfen Kraul", "Scarlet Monastery", "Razorfen Downs",
-  "Uldaman", "Zul'Farrak", "Maraudon", "The Temple of Atal'Hakkar", "Blackrock Depths",
-  "Blackrock Spire", "Dire Maul", "Scholomance", "Stratholme", "Molten Core", "Onyxia's Lair",
-  "Hall of Thanes", "Ruins of Lordaeron", "Excavation Site", "City of Dalaran", "The Drowned City",
-  "Krol'dok Stronghold", "Alcaz Prison", "Blackmaw Hold", "Shaper's Terrace", "The Barrow Deeps", "Hyjal Summit",
-}
-local function plain(s) return (s:lower():gsub("^the ", ""):gsub("[^%w]", "")) end
-local slugOfName = {}
-for i, name in ipairs(PLACE_NAMES) do slugOfName[plain(name)] = Art.PLACE_SLUGS[i] end
-
--- The slug of a place from its name ("The Deadmines" or "Deadmines"), or nil when we have no painting for it.
-function Art.slugOf(name)
-  if type(name) ~= "string" then return nil end
-  return slugOfName[plain(name)]
-end
-
--- The slug of an event's `place` ({ ref, name } or nil), or nil when there is no place or no painting of it.
+-- The painting's key for an event's `place` ({ ref, slug, name } or nil), or nil when there is no place or no
+-- painting of it. The list (Sync/Places.lua) says which painting a place has.
 function Art.slugOfPlace(place)
-  return Art.slugOf(type(place) == "table" and place.name or nil)
+  local e = ns.Places.match(place)
+  return e and e.art or nil
 end
 
 Art.SCENE_NAMES = { "campfire", "map", "book", "tavern" } -- cells 0..3, left to right, top row then bottom

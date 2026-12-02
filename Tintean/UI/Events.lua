@@ -1,6 +1,7 @@
--- What the Events tab and an event's page say. Pure: no widgets; callers pass env = { guild, now, date, guildOffset? }
--- (UI.Frame.env() has the first three). The words are the README's strings table (docs/mockups/addon), and where
--- the table has no row for a state this file says so beside it. Text from guildmates is escaped and bounded here.
+-- What the Events tab and an event's page say. Pure: no widgets; callers pass env = { guild, circles?, now, date,
+-- guildOffset? } (UI.Frame.env() has the first four; with no `circles`, the guild's store is the only one). The words
+-- are the README's strings table (docs/mockups/addon), and where the table has no row for a state this file says so
+-- beside it. Text from guildmates is escaped and bounded here.
 local _, ns = ...
 ns = ns or {}
 
@@ -14,9 +15,14 @@ local esc, number = UI.esc, UI.number
 
 local function bodyOf(r) return type(r) == "table" and type(r.body) == "table" and r.body or {} end
 local function live(r) return r ~= nil and not r.deleted end
-local function isGroup(b) return b.group ~= nil and b.group ~= ns.Json.null end
+local isGroup = ns.Sync.isGroup
 local function cap1(s) return (s:gsub("^%l", string.upper)) end
 local function words(n) return number(n):lower() end
+
+-- fn(item) for each of `list`, guarded one at a time: a record that can't be read is recorded and costs only itself.
+local function readEach(list, fn)
+  for _, item in ipairs(list) do ns.guard("read event", fn, item) end
+end
 
 -- A guildmate's text, bounded to `n` bytes (never cutting a character in two) and escaped.
 -- E.cut leaves it as written (for the note box, which is edited and sent back); E.bound is what a font string gets.
@@ -99,16 +105,43 @@ local function signups(g)
   return by
 end
 
--- The events and the sign-ups held, worked out once so a screen can hand them to E.month and E.list.
+-- The events and the sign-ups held in one store.
 function E.held(g)
   if type(g) ~= "table" then return {}, {} end
   return events(g), signups(g)
 end
 
--- Guild events in the next seven days that none of my characters has answered (the same rule as UI.count).
+-- Every event of every circle on screen in one list, by start, each once (Sync.hidden): { ev, c (its circle), by (its
+-- sign-ups), ids (my roster ids in that circle) }. Worked out once so a screen can hand it to E.month, E.list and E.dayRows.
+function E.all(env)
+  local out = {}
+  for _, c in ipairs(UI.circles(env)) do
+    local evs, by = E.held(c.g)
+    local ids = UI.myIds(c.g)
+    for _, ev in ipairs(evs) do
+      if not ns.Sync.hidden(c, ev.id) then out[#out + 1] = { ev = ev, c = c, by = by[ev.id], ids = ids } end
+    end
+  end
+  table.sort(out, function(a, b)
+    if a.ev.body.starts ~= b.ev.body.starts then return a.ev.body.starts < b.ev.body.starts end
+    return a.ev.id < b.ev.id
+  end)
+  return out
+end
+
+-- The name of the group whose event this is, bounded and escaped; nil for the guild's own.
+local function groupOf(c, b)
+  if c.kind == "group" then return bound(c.g.name or c.slug, 60) end
+  if isGroup(b) then return bound(b.group.name, 60) or "" end
+  return nil
+end
+E.groupOf = groupOf -- a bulletin's row names its group the same way (UI.Bulletins)
+
+-- An event in the next seven days that none of my characters has answered (the same rule as UI.count). A group's shown
+-- in the guild never counts, so callers ask only about a circle's own.
 local function unanswered(ev, ids, now, list)
   local b = bodyOf(ev)
-  if isGroup(b) or b.cancelled or b.starts < now or b.starts >= now + 7 * DAY or #ids == 0 then return false end
+  if b.cancelled or b.starts < now or b.starts >= now + 7 * DAY or #ids == 0 then return false end
   for _, s in ipairs(list or {}) do
     for _, id in ipairs(ids) do
       if s.id == ev.id .. ":" .. id then return false end
@@ -118,11 +151,12 @@ local function unanswered(ev, ids, now, list)
 end
 
 -- The month `shift` months from today's: { title, prev, next, cells = { { day, out, today, dots, red, past, ids, at } } }.
--- ids are the day's events (a cell with none is not a button); `at` is when the first starts, for the day's heading.
+-- ids are the day's events (a cell with none is not a button) and slugs[i] the circle of ids[i] (nil: the guild's);
+-- `at` is when the first starts, for the day's heading.
 -- dots are "sea" (the guild's), "flame" (a group's own) and "ring" (cancelled).
--- `evs` and `by` (E.held) are worked out here when not given. nil when the clock can't be read as a date.
-function E.month(env, shift, evs, by)
-  local g, now, date = env.guild, env.now, env.date
+-- `all` (E.all) is worked out here when not given. nil when the clock can't be read as a date.
+function E.month(env, shift, all)
+  local now, date = env.now, env.date
   local t = date("*t", now)
   if type(t) ~= "table" then return nil end
   local idx = t.year * 12 + (t.month - 1) + (shift or 0)
@@ -132,34 +166,33 @@ function E.month(env, shift, evs, by)
   local len = civil(m == 12 and y + 1 or y, m % 12 + 1, 1) - firstDay
   local prevLen = firstDay - civil(m == 1 and y - 1 or y, (m + 10) % 12 + 1, 1)
   local marks = {}
-  local ids = UI.myIds(g)
-  if not evs then evs, by = E.held(g) end
-  for _, ev in ipairs(evs) do
-    pcall(function() -- one bad record leaves its own day alone, not the month
-      local b = ev.body
-      local et = date("*t", b.starts)
-      if type(et) == "table" and et.year == y and et.month == m then
-        local k = marks[et.day] or { dots = {}, over = true, ids = {} }
-        marks[et.day] = k
-        k.ids[#k.ids + 1] = ev.id
-        k.at = k.at or b.starts
-        local dot = b.cancelled and "ring" or (isGroup(b) and "flame" or "sea")
-        local has = false
-        for _, d in ipairs(k.dots) do if d == dot then has = true end end
-        if not has then k.dots[#k.dots + 1] = dot end
-        if unanswered(ev, ids, now, (by or {})[ev.id]) then k.red = true end
-        if not ended(b, now) then k.over = false end
-      end
-    end)
-  end
-  local today = civil(t.year, t.month, t.day)
+  readEach(all or E.all(env), function(it) -- one bad record leaves its own day alone, not the month
+    local ev = it.ev
+    local b = ev.body
+    local et = date("*t", b.starts)
+    if type(et) == "table" and et.year == y and et.month == m then
+      local k = marks[et.day] or { dots = {}, over = true, ids = {}, slugs = {} }
+      marks[et.day] = k
+      k.ids[#k.ids + 1] = ev.id
+      k.slugs[#k.ids] = it.c.slug
+      k.at = k.at or b.starts
+      local group = groupOf(it.c, b)
+      local dot = b.cancelled and "ring" or (group and "flame" or "sea")
+      local has = false
+      for _, d in ipairs(k.dots) do if d == dot then has = true end end
+      if not has then k.dots[#k.dots + 1] = dot end
+      if not ns.Sync.shared(it.c, b) and unanswered(ev, it.ids, now, it.by) then k.red = true end
+      if not ended(b, now) then k.over = false end
+    end
+  end)
   local cells = {}
   for i = 1, lead do cells[#cells + 1] = { day = prevLen - lead + i, out = true } end
   for d = 1, len do
     local k = marks[d] or {}
     cells[#cells + 1] = { day = d, today = (t.year == y and t.month == m and t.day == d) or nil,
-      dots = k.dots or {}, red = k.red, past = k.over or nil, ids = k.ids or {}, at = k.at,
-      stamp = now + (firstDay + d - 1 - today) * DAY } -- a moment on that day by the player's clock (Plan an event's)
+      dots = k.dots or {}, red = k.red, past = k.over or nil, ids = k.ids or {}, slugs = k.slugs or {}, at = k.at,
+      -- this time of day on that day, by the player's clock (Plan an event's), whatever the clocks do between
+      stamp = time({ year = y, month = m, day = d, hour = t.hour, min = t.min, sec = t.sec }) }
   end
   local n = 0
   while #cells % 7 ~= 0 do n = n + 1; cells[#cells + 1] = { day = n, out = true } end
@@ -226,7 +259,7 @@ end
 local function dayParts(date, t)
   local d, h = date("%a %d", t), date("%H:%M", t)
   if type(d) ~= "string" or type(h) ~= "string" then return nil end
-  return (d:gsub("^(%a+) 0", "%1 ")), h
+  return UI.noNought(d), h
 end
 
 -- A group's counts from its record: whole numbers, 0 for anything that isn't a number or is below 0, shown no higher than 999.
@@ -240,90 +273,89 @@ local function countsOf(b)
 end
 
 -- A group's row sub after its name: "three in, one maybe"; one part when only one has anyone; "nobody's answered yet" when neither.
-local function groupCounts(b)
-  local yes, maybe = countsOf(b)
+local function groupCounts(yes, maybe)
   local parts = {}
   if yes > 0 then parts[#parts + 1] = words(yes) .. " in" end
   if maybe > 0 then parts[#parts + 1] = words(maybe) .. " maybe" end
   return #parts > 0 and table.concat(parts, ", ") or "nobody's answered yet"
 end
 
-local function row(env, ev, by, ids)
+local function row(env, it)
+  local ev, ids = it.ev, it.ids
   local b = ev.body
-  local c = tally(by[ev.id])
-  local r = { id = ev.id, title = bound(b.title, 80) or "an event", group = isGroup(b) or nil, cancelled = b.cancelled or nil,
+  local c = tally(it.by)
+  local group = groupOf(it.c, b)
+  local r = { id = ev.id, slug = it.c.slug, title = bound(b.title, 80) or "an event", group = group and true or nil,
+    cancelled = b.cancelled or nil,
     over = ended(b, env.now) or nil, starts = b.starts, art = UI.Art.slugOfPlace(b.place),
     short = bound(b.title, 22) }
   r.day, r.time = dayParts(env.date, b.starts)
   if not r.day then return nil end
-  local parts
+  local shared = ns.Sync.shared(it.c, b)
   if b.cancelled then
     local who = first(type(ev.author) == "table" and ev.author.name)
     r.sub = who and (bound(who, 40) .. " cancelled it") or nil -- no row in the table without a name: the sub line is left out
+    if group then r.sub = group .. "'s" .. (r.sub and (" · " .. r.sub) or " event") end
     r.status = "cancelled"
-  elseif isGroup(b) then
-    r.sub = (bound(b.group.name, 60) or "") .. "'s · " .. groupCounts(b)
+    return r
+  end
+  if group then
+    -- The guild's feed has only the counts; a group's own has the sign-ups, and they are counted here.
+    local yes, maybe = c.yes, c.maybe
+    if shared then yes, maybe = countsOf(b) end
+    r.sub = group .. "'s · " .. groupCounts(yes, maybe)
   else
-    parts = { "The guild" }
+    local parts = { "The guild" }
     if ROW_ACT[b.activity] then parts[#parts + 1] = ROW_ACT[b.activity] end
     parts[#parts + 1] = countText(b, c)
     local short = shortOf(b, c)[1]
     if short and c.yes > 0 then parts[#parts + 1] = shortText(short) end
     r.sub = table.concat(parts, " · ")
-    local st = mine(env.guild, ids, ids[1], ev.id)
+  end
+  if not shared then
+    local st = mine(it.c.g, ids, ids[1], ev.id)
     if st then r.status = STATUS[st]
-    elseif unanswered(ev, ids, env.now, by[ev.id]) then r.status, r.red = "not yet", true end
+    elseif unanswered(ev, ids, env.now, it.by) then r.status, r.red = "not yet", true end
   end
   return r
 end
 
 -- { coming = rows, earlier = rows (the last fourteen days, newest first), toAnswer = n }.
 -- Coming up is cut at E.MAX_COMING rows, the last being "N more" (a row with `more` set and no id).
--- `evs` and `by` (E.held) are worked out here when not given. One record that can't be read is left out.
+-- `all` (E.all) is worked out here when not given. One record that can't be read is left out.
 E.MAX_COMING = 50
-function E.list(env, evs, by)
-  local g, now = env.guild, env.now
+function E.list(env, all)
+  local now = env.now
   local out = { coming = {}, earlier = {}, toAnswer = 0 }
-  if type(g) ~= "table" then return out end
-  local ids = UI.myIds(g)
-  if not evs then evs, by = E.held(g) end
   local left = 0
-  for _, ev in ipairs(evs) do
-    pcall(function()
-      local b = ev.body
-      local coming = not ended(b, now)
-      if not coming and b.starts < now - 14 * DAY then return end
-      local r = row(env, ev, by, ids)
-      if not r then return end
-      if coming then
-        if #out.coming < E.MAX_COMING then out.coming[#out.coming + 1] = r else left = left + 1 end
-        if r.red then out.toAnswer = out.toAnswer + 1 end
-      else
-        table.insert(out.earlier, 1, r)
-      end
-    end)
-  end
+  readEach(all or E.all(env), function(it)
+    local b = it.ev.body
+    local coming = not ended(b, now)
+    if not coming and b.starts < now - 14 * DAY then return end
+    local r = row(env, it)
+    if not r then return end
+    if coming then
+      if #out.coming < E.MAX_COMING then out.coming[#out.coming + 1] = r else left = left + 1 end
+      if r.red then out.toAnswer = out.toAnswer + 1 end
+    else
+      table.insert(out.earlier, 1, r)
+    end
+  end)
   if left > 0 then out.coming[#out.coming + 1] = { more = true, title = cap1(words(left)) .. " more" } end
   return out
 end
 
--- The rows for one day's events (the ids from a month cell), whatever their age; one that can't be read is left out.
-function E.dayRows(env, ids, evs, by)
+-- The rows for one day's events (a month cell's ids and slugs), whatever their age; one that can't be read is left out.
+function E.dayRows(env, cell, all)
   local out = {}
-  local g = env.guild
-  if type(g) ~= "table" or type(ids) ~= "table" then return out end
+  if type(cell) ~= "table" then return out end
   local want = {}
-  for _, id in ipairs(ids) do want[id] = true end
-  local mine_ = UI.myIds(g)
-  if not evs then evs, by = E.held(g) end
-  for _, ev in ipairs(evs) do
-    if want[ev.id] then
-      pcall(function()
-        local r = row(env, ev, by or {}, mine_)
-        if r then out[#out + 1] = r end
-      end)
-    end
-  end
+  for i, id in ipairs(cell.ids or {}) do want[ns.Sync.ref(id, cell.slugs[i])] = true end
+  readEach(all or E.all(env), function(it)
+    if not want[ns.Sync.ref(it.ev.id, it.c.slug)] then return end
+    local r = row(env, it)
+    if r then out[#out + 1] = r end
+  end)
   return out
 end
 
@@ -345,10 +377,10 @@ function E.strip(env, list)
   out[1] = { n = figure(list.toAnswer), l = "to answer this week", dot = list.toAnswer > 0 or nil }
   out[2] = { n = figure(week), l = week == 1 and "event this week" or "events this week" }
   if nxt then
-    local ok, at = pcall(env.date, "%a %H:%M", nxt.starts)
-    if ok and type(at) == "string" then out[#out + 1] = { n = at, l = "next: " .. nxt.short, gold = true } end
+    local at = UI.dated(env.date, "%a %H:%M", nxt.starts)
+    if at then out[#out + 1] = { n = at, l = "next: " .. nxt.short, gold = true } end
   end
-  if type(env.online) == "number" and env.online >= 0 then
+  if env.guildName ~= "" and type(env.online) == "number" and env.online >= 0 then -- no guild, no guildmates
     out[#out + 1] = { n = figure(env.online), l = env.online == 1 and "guildmate on now" or "guildmates on now" }
   end
   return out
@@ -377,10 +409,26 @@ E.TEXT = {
   movedLine = "%s's sign-up was cancelled when %s signed up.",
   sent = "Your sign-up is with guildmates online. The website gets it at the next logout by anyone with the desktop app.",
   sentGroup = "Saved on this computer. The desktop app, or the For the website paste, takes it to tintean.net.", -- a group's sign-up goes to no guildmate
+  -- In a group's own circle: sent on its channel, or kept (not in the channel). A group's sign-up goes up only from the
+  -- computer it was made on, by the desktop app or the For the website paste.
+  sentOwn = "Your sign-up is with members online. The website gets it when you log out with the desktop app.", -- for Joe to read
+  sentLocal = "Saved on this computer. The desktop app takes it to tintean.net.", -- for Joe to read
+  -- After a new event or bulletin: sent to guildmates or members, or only kept (E.madeText).
+  madeSent = "Guildmates online have it. The website gets it at the next logout by anyone with the desktop app.",
+  madeOwn = "Members online have it. The website gets it at the next logout by anyone with the desktop app.", -- for Joe to read
+  madeKept = "Saved on this computer. The website gets it when you log out with the desktop app.",
   noteLong = "A note can be at most 120 letters.",
   pills = { { "yes", "I'm in" }, { "maybe", "Maybe" }, { "no", "Can't" } },
+  asked = "Asked", -- W6 (docs/copy-voice.md, What an event asks)
+  save = "Save", -- T250: beside a note that differs from the one sent
   roles = { tank = "Tank", healer = "Healer", dps = "Damage" },
 }
+
+-- `group`: made in a group's own circle.
+function E.madeText(status, group)
+  if status == "sent" then return group and E.TEXT.madeOwn or E.TEXT.madeSent end
+  return group and E.TEXT.sentLocal or E.TEXT.madeKept
+end
 
 ---------------------------------------------------------------------------------------------- an event's page
 
@@ -419,14 +467,10 @@ local function classLine(r)
   return #parts > 0 and table.concat(parts, " · ") or nil
 end
 
-local function fullDate(date, t, utc) return (date((utc and "!" or "") .. "%A %d %B", t):gsub("^(%a+) 0(%d) ", "%1 %2 ")) end
+local function fullDate(date, t, utc) return UI.noNought(UI.dated(date, (utc and "!" or "") .. "%A %d %B", t)) end
 
 -- "Saturday 14 November": the heading while one day of the month strip is chosen. nil when the clock can't be read.
-function E.dayText(env, at)
-  if type(at) ~= "number" then return nil end
-  local ok, s = pcall(fullDate, env.date, at)
-  return ok and type(s) == "string" and s or nil
-end
+function E.dayText(env, at) return fullDate(env.date, at) end
 
 -- "Saturday 14 November, 20:00 for the guild · 19:00 for you" where the clocks differ, else the one time.
 -- env.guildOffset is the guild's seconds east of UTC; nothing in the inbox or the records holds it yet, so it is
@@ -440,9 +484,9 @@ function E.whenText(env, starts)
   return theirs .. " for the guild · " .. date("%H:%M", starts) .. " for you"
 end
 
-local function metaLine(b, ev)
-  if isGroup(b) then return (ACT[b.activity] or "Event") .. " · " .. (bound(b.group.name, 60) or "") end
-  local parts = { ACT[b.activity] or "Event" }
+-- `group`: the name of a group's own event in its circle, said after the activity.
+local function metaLine(b, ev, group)
+  local parts = { ACT[b.activity] or "Event", group }
   if type(b.size) == "number" then parts[#parts + 1] = words(b.size) .. (b.size == 1 and " player" or " players") end
   if type(b.minutes) == "number" and b.minutes > 0 then
     parts[#parts + 1] = b.minutes % 60 == 0 and (words(b.minutes / 60) .. (b.minutes == 60 and " hour" or " hours")) or (b.minutes .. " minutes")
@@ -468,6 +512,22 @@ local function groupLine(b)
   return "Members sign up on tintean.net." .. (c and (" " .. c) or "")
 end
 
+-- What the event asks (the record's `asks`, formats/README.md), as lines to show: at most E.MAX_ASKS texts, each one
+-- line, bounded and safe; nil for none. Guildmates carry these records, so each part is checked. Only the server fills
+-- `asks`: an edit made in the game has none, so they are read from the version held under it.
+E.MAX_ASKS = 20
+function E.asks(g, eventId)
+  local list = bodyOf((g.records or {})["event|" .. eventId]).asks
+  if type(list) ~= "table" then return nil end
+  local out = {}
+  for i = 1, math.min(#list, E.MAX_ASKS) do
+    local ask = list[i]
+    local line = type(ask) == "table" and ns.Text.clean(ask.text, ns.Text.CAPS.ask):gsub("\n", " ") or ""
+    if line:find("%S") then out[#out + 1] = line end
+  end
+  return #out > 0 and out or nil
+end
+
 -- The "Your sign-up" part of a page for the character logged in (`meId`): p.me and p.note, and what the answer held is
 -- (name, first name, status, role). `mySignup` is the version held (a group's is in `mine`); `hint` is the note box's.
 function E.myPart(g, p, meId, pick, mySignup, hint, max)
@@ -482,12 +542,12 @@ function E.myPart(g, p, meId, pick, mySignup, hint, max)
   for _, r in ipairs(roles) do if r == chosen then fits = true end end
   if not fits then chosen = roles[1] end
   p.me = { name = myName, first = myFirst, line = classLine(meRec), color = E.classColor(bodyOf(meRec).class), class = type(bodyOf(meRec).class) == "string" and bodyOf(meRec).class or nil, roles = roles, role = chosen,
-    status = st, pending = (mySignup and mySignup.pending) or nil }
+    status = st, held = role, pending = (mySignup and mySignup.pending) or nil } -- held: the role that was sent
   -- value is for a font string (pipes doubled); text is as written, for the edit box only, so a pipe doesn't double on each round trip
   local held = live(mySignup) and bodyOf(mySignup).note or nil
   p.note = { value = bound(held, ns.Text.CAPS.note), text = E.cut(held, ns.Text.CAPS.note), hint = hint, max = max }
   -- A held note over the limit (not written here) is left out of the box, so answering again is never refused for it.
-  if max and type(held) == "string" and ns.Text.letters(held) > max then p.note.text = nil end
+  if max and type(held) == "string" and ns.Text.letters(held) > max then p.note.text, p.note.hidden = nil, true end
   return myName, myFirst, st, role
 end
 
@@ -506,10 +566,13 @@ local function groupAltNotice(g, eventId, ids, myFirst)
   end
 end
 
--- The page for one event. `pick` is the role chosen on the page, if any. Returns nil when the event isn't held.
-local function pageOf(env, eventId, pick)
-  local g, now, date = env.guild, env.now, env.date
-  if type(g) ~= "table" then return nil end
+-- The page for one event of the circle `slug` (nil: the guild's). `pick` is the role chosen on the page, if any.
+-- Returns nil when that circle isn't on screen or doesn't hold the event.
+local function pageOf(env, eventId, pick, slug)
+  local now, date = env.now, env.date
+  local circle = ns.Sync.find(slug, UI.circles(env))
+  if not circle or ns.Sync.hidden(circle, eventId) then return nil end
+  local g = circle.g
   local ev = Store.current(g, "event", eventId)
   if not live(ev) or type(bodyOf(ev).starts) ~= "number" then return nil end
   local b = ev.body
@@ -517,13 +580,17 @@ local function pageOf(env, eventId, pick)
   local meId = ids[1]
   local list = signups(g)[eventId] or {}
   local c = tally(list)
-  local p = { id = eventId, starts = b.starts, title = bound(b.title, 80) or "an event", when = E.whenText(env, b.starts), meta = metaLine(b, ev),
-    art = UI.Art.slugOfPlace(b.place) }
-  if isGroup(b) then
+  local shared = ns.Sync.shared(circle, b)
+  local gname = groupOf(circle, b)
+  local p = { id = eventId, slug = circle.slug, key = ns.Sync.ref(eventId, circle.slug), starts = b.starts,
+    title = bound(b.title, 80) or "an event", when = E.whenText(env, b.starts),
+    meta = shared and ((ACT[b.activity] or "Event") .. " · " .. gname) or metaLine(b, ev, gname),
+    art = UI.Art.slugOfPlace(b.place), ownGroup = circle.kind == "group" or nil, asks = E.asks(g, eventId) }
+  if shared then
     p.state = "group"
-    local gname = bound(b.group.name, 60) or ""
     -- A member (the server listed this character for this event in `mine.may`) signs up here; anyone else reads the counts.
-    if meId and not b.cancelled and not ended(b, now) and Store.mayOf(g, eventId, meId) then
+    if meId and not b.cancelled and not ended(b, now) and Store.mayOf(g, eventId, meId)
+        and not ns.Sync.closed(circle, eventId) then
       local mySignup = Store.currentMine(g, "signup", eventId .. ":" .. tostring(meId))
       local myName, myFirst, st = E.myPart(g, p, meId, pick, mySignup, "A note, if you like", ns.Edit.GROUP_NOTE)
       p.groupEvent = true
@@ -541,7 +608,7 @@ local function pageOf(env, eventId, pick)
   if b.cancelled then
     p.state, p.faded = "cancelled", true
     local mineCancel = type(ev.author) == "table" and ev.author.roster == meId
-    local day = (date("%a %d %b", type(ev.at) == "number" and ev.at or now):gsub("^(%a+) 0", "%1 "))
+    local day = UI.noNought(date("%a %d %b", type(ev.at) == "number" and ev.at or now))
     p.banner = { mineCancel and "You cancelled this event." or (who and (bound(who, 40) .. " cancelled this event on " .. day .. ".") or "This event was cancelled.") }
   elseif ended(b, now) then
     p.state = "over"
@@ -616,7 +683,8 @@ local function pageOf(env, eventId, pick)
 
   -- my sign-up
   local myName, myFirst, st, role = E.myPart(g, p, meId, pick, Store.current(g, "signup", eventId .. ":" .. tostring(meId)),
-    "A note" .. (p.organiser and (" for " .. p.organiser) or "") .. ", if you like") -- "A note, if you like" has no row in the table
+    "A note" .. (p.organiser and (" for " .. p.organiser) or "") .. ", if you like", -- "A note, if you like" has no row in the table
+    p.ownGroup and ns.Edit.GROUP_NOTE or nil)
   local lines, otherAlts, altIn = {}, {}, nil
   for i = 2, #ids do
     local altRec = Store.current(g, "roster", ids[i])
@@ -645,16 +713,16 @@ local function pageOf(env, eventId, pick)
 end
 
 -- The page for one event, or nil when it isn't held or can't be read (a date the clock can't turn into words).
-function E.page(env, eventId, pick)
-  local ok, p = pcall(pageOf, env, eventId, pick)
-  return ok and p or nil
+function E.page(env, eventId, pick, slug)
+  local _, p = ns.guardValue("read event page", pageOf, env, eventId, pick, slug)
+  return p
 end
 
 -- A word (Words.forEvent's answer) as lines. nil for nothing to say.
 function E.word(w, title)
   if type(w) ~= "table" then return nil end
   if w.relayed then
-    return { relayed = true, lines = { "Your sign-up for " .. title .. " comes with a pacing warning. Sign up again from your own computer, or on the website, to read it.",
+    return { relayed = true, lines = { "Your sign-up for " .. title .. " comes with a warning. Sign up again from your own computer, or on the website, to read it.",
       "Without the desktop app, sign up on the website." } }
   end
   local texts = {}

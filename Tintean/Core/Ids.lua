@@ -17,11 +17,12 @@ local function seed()
   local clocks = { time, GetTime, debugprofilestop }
   for i = 1, 3 do
     if clocks[i] then
-      local ok, v = pcall(clocks[i])
-      if ok and type(v) == "number" then n = n + math.floor(v * 1000) * (i * 2 + 1) end
+      local v = clocks[i]()
+      if type(v) == "number" then n = n + math.floor(v * 1000) * (i * 2 + 1) end
     end
   end
-  pcall(math.randomseed, n % 2147483647)
+  -- Looked for, not assumed: this runs at load, where nothing would catch a missing one.
+  if type(math.randomseed) == "function" then math.randomseed(n % 2147483647) end
   return n
 end
 Ids.seeded = seed()

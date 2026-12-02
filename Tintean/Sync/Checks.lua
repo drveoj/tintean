@@ -1,6 +1,7 @@
 -- Local checks on an edit received from a guildmate (formats/game.md section 8; fixture game/relay.json).
 -- Checks.run(guild, raw, ctx) -> { ok = true, change, unchecked } or { ok = false, reason }.
 --   ctx.now   the clock in epoch seconds;   ctx.rank(name) -> the game roster's rank index for a name, or nil.
+--   ctx.group  a group's slug when the store is that group's circle (its events are then the circle's own).
 -- Reasons: unknown_kind, invalid, unknown_author, forbidden. (`flood` is the caller's: it needs the sender.)
 -- Pure apart from Checks.gameRank, which reads the game's roster. Impersonation is the accepted trust model
 -- (decisions.md, M19.10): these checks say what the game can say, not who really sent the edit.
@@ -53,6 +54,13 @@ function Checks.rosterName(b)
   return b.first .. (type(b.second) == "string" and (" " .. b.second) or "")
 end
 
+-- Whether a body names a group other than the circle's own (`ctx.group`, a group's slug; the guild's circle has none).
+local function foreign(b, ctx)
+  local g = b.group
+  if g == nil or g == null then return false end
+  return not (ctx.group and type(g) == "table" and g.slug == ctx.group)
+end
+
 function Checks.rules(guild, c, ctx)
   local kind, unchecked = c.kind, false
   if kind == "roster" then return "forbidden" end -- the roster comes from Blizzard (the server says read_only)
@@ -87,7 +95,7 @@ function Checks.rules(guild, c, ctx)
   -- 5. Targets.
   if kind == "event" then
     local held = guild.records["event|" .. c.id]
-    if (c.body ~= null and bodyOf(c).group ~= nil and bodyOf(c).group ~= null) or (live(held) and bodyOf(held).group ~= nil and bodyOf(held).group ~= null) then
+    if (c.body ~= null and foreign(bodyOf(c), ctx)) or (live(held) and foreign(bodyOf(held), ctx)) then
       return "invalid"
     end
   elseif kind == "signup" then
@@ -98,7 +106,7 @@ function Checks.rules(guild, c, ctx)
       return nil, true
     end
     local b = bodyOf(ev)
-    if ev.deleted or (b.group ~= nil and b.group ~= null) then return "invalid" end
+    if ev.deleted or foreign(b, ctx) then return "invalid" end
     if not c.deleted and (b.cancelled == true or (type(b.starts) == "number" and b.starts + (b.minutes or 0) * 60 < ctx.now)) then
       return "invalid"
     end
@@ -123,10 +131,7 @@ end
 
 ---------------------------------------------------------------------------------------------- the game's roster
 
-local function plain(v)
-  local ok, s = ns.try(issecretvalue, v)
-  return not (ok and s == true)
-end
+local function plain(v) return not ns.secret(v) end
 
 local function fold(s) return (s:gsub("%-", " ")) end
 
@@ -137,15 +142,14 @@ Checks.CACHE = 30 -- seconds: the roster is read at most this often (a full guil
 -- them ("First Surname"), with a hyphen and a space treated alike.
 function Checks.gameRank(name)
   if type(name) ~= "string" then return nil end
-  local okT, t = ns.try(GetTime)
-  t = okT and type(t) == "number" and t or 0
+  local t = GetTime()
   if not cache or t - cacheAt >= Checks.CACHE then
     cache, cacheAt = {}, t
-    local ok, total = ns.try(GetNumGuildMembers)
-    if ok and type(total) == "number" and plain(total) then
+    local total = GetNumGuildMembers()
+    if type(total) == "number" and plain(total) then
       for i = 1, math.min(total, 1000) do
-        local ok2, n, _, idx = ns.try(GetGuildRosterInfo, i)
-        if ok2 and type(n) == "string" and type(idx) == "number" and plain(n) and plain(idx) then
+        local n, _, idx = ns.collect(GetGuildRosterInfo, i) -- through ns.collect: too many returns for pcall
+        if type(n) == "string" and type(idx) == "number" and plain(n) and plain(idx) then
           cache[n], cache[fold(n)] = idx, idx
         end
       end

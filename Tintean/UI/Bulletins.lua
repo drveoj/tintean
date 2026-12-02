@@ -21,11 +21,7 @@ B.TEXT = {
 }
 
 -- "Tue 10 Nov": the day without a leading nought.
-local function day(date, t)
-  if type(t) ~= "number" then return nil end
-  local ok, s = pcall(date, "%a %d %b", t)
-  return ok and type(s) == "string" and (s:gsub("^(%a+) 0", "%1 ")) or nil
-end
+local function day(date, t) return UI.noNought(UI.dated(date, "%a %d %b", t)) end
 
 local function figure(n) return n == 0 and "None" or number(n) end
 
@@ -55,36 +51,56 @@ local function firstWriter(g, r)
   return E.first(by)
 end
 
--- Every live bulletin held (pending edits included), unexpired, pinned first and then newest.
-function B.held(g, now)
-  local ids, list = {}, {}
-  for _, map in ipairs({ g.records or {}, g.pending or {} }) do
-    for slot in pairs(map) do
-      local id = slot:match("^bulletin|(.+)$")
-      if id then ids[id] = true end
+-- Every live bulletin of every circle in `circles` (pending edits included), unexpired, in one list, pinned first and
+-- then newest: { r, c (its circle), at (when first posted) }.
+function B.all(circles, now)
+  local list = {}
+  for _, c in ipairs(circles) do
+    local g, ids = c.g, {}
+    for _, map in ipairs({ g.records or {}, g.pending or {} }) do
+      for slot in pairs(map) do
+        local id = slot:match("^bulletin|(.+)$")
+        if id then ids[id] = true end
+      end
+    end
+    for id in pairs(ids) do
+      local r = Store.current(g, "bulletin", id)
+      local b = bodyOf(r)
+      if live(r) and type(b.title) == "string" and not (type(b.expires) == "number" and b.expires <= now) then
+        list[#list + 1] = { r = r, c = c, at = B.created(g, r) }
+      end
     end
   end
-  for id in pairs(ids) do
-    local r = Store.current(g, "bulletin", id)
-    local b = bodyOf(r)
-    if live(r) and type(b.title) == "string" and not (type(b.expires) == "number" and b.expires <= now) then list[#list + 1] = r end
-  end
-  local stamp = {}
-  for _, r in ipairs(list) do stamp[r] = B.created(g, r) end
-  table.sort(list, function(a, c)
-    local pa, pc = bodyOf(a).pinned == true, bodyOf(c).pinned == true
-    if pa ~= pc then return pa end
-    local ta, tc = stamp[a], stamp[c]
-    if ta ~= tc then return ta > tc end
-    return a.id < c.id
+  table.sort(list, function(a, z)
+    local pa, pz = bodyOf(a.r).pinned == true, bodyOf(z.r).pinned == true
+    if pa ~= pz then return pa end
+    if a.at ~= z.at then return a.at > z.at end
+    if a.r.id ~= z.r.id then return a.r.id < z.r.id end
+    return (a.c.slug or "") < (z.c.slug or "")
   end)
   return list
 end
 
--- The foot (first writer and first-posted date): "Pinned · Brannoc, Tue 10 Nov · up until Sun 22 Nov", each part only when there is something to say.
-local function foot(g, r, b, date)
-  local parts = {}
-  if b.pinned == true then parts[#parts + 1] = "Pinned" end
+-- One store's own, in the same order.
+function B.held(g, now)
+  local out = {}
+  for i, it in ipairs(B.all({ { g = g } }, now)) do out[i] = it.r end
+  return out
+end
+
+-- A page's foot: "Pinned · Brannoc, Tue 10 Nov · up until Sun 22 Nov", each part only when there is something to say.
+-- A group's starts with its name (`group`): "Emberwatch · Brannoc · Tue 10 Nov".
+local function footLine(group, pinned, who, when, upTo)
+  local parts = { group }
+  if pinned then parts[#parts + 1] = "Pinned" end
+  if who and when then parts[#parts + 1] = who .. (group and " · " or ", ") .. when
+  elseif who or when then parts[#parts + 1] = who or when end
+  if upTo then parts[#parts + 1] = "up until " .. upTo end
+  return table.concat(parts, " · ")
+end
+
+-- A held bulletin's foot (first writer and first-posted date).
+local function foot(g, r, b, date, group)
   -- The first writer and the first-posted date; a record without `by` (held from before) names its latest author.
   local who = firstWriter(g, r)
   local when
@@ -93,40 +109,49 @@ local function foot(g, r, b, date)
     who = E.first(type(r.author) == "table" and r.author.name or nil)
     when = day(date, r.at)
   end
-  if who and when then parts[#parts + 1] = bound(who, 40) .. ", " .. when
-  elseif who or when then parts[#parts + 1] = who and bound(who, 40) or when end
   local upTo = type(b.expires) == "number" and day(date, b.expires) or nil
-  if upTo then parts[#parts + 1] = "up until " .. upTo end
-  return table.concat(parts, " · ")
+  return footLine(group, b.pinned == true, who and bound(who, 40), when, upTo)
 end
 
--- The tab: { pages, strip }. A page is { id, title, text, foot, state, event = { id, title, art } }, where state is
--- "unseen" (the button), "seen" ("You've seen this") or nil (a character not on the roster can't mark anything seen).
+-- One bulletin's page; `ids` and `person` are mine in its circle.
+local function pageOf(date, r, c, ids, person)
+  local g, b = c.g, bodyOf(r)
+  local p = { id = r.id, slug = c.slug, key = ns.Sync.ref(r.id, c.slug), title = bound(b.title, 80) or "", text = bound(b.text, 600) or "",
+    foot = foot(g, r, b, date, c.kind == "group" and E.groupOf(c, b) or nil), pinned = b.pinned == true }
+  if #ids > 0 then p.state = UI.hasSeen(c, r.id, ids, person) and "seen" or "unseen" end
+  if type(b.event) == "string" then
+    local ev = Store.current(g, "event", b.event)
+    local eb = bodyOf(ev)
+    if live(ev) and type(eb.title) == "string" then
+      p.event = { id = b.event, slug = ns.Sync.showing(c, b.event), title = bound(eb.title, 80),
+        art = UI.Art.slugOfPlace(eb.place) }
+    end
+  end
+  return p
+end
+
+-- The tab, over every circle on screen: { pages, strip }. A page is { id, slug (its circle; nil: the guild's), key
+-- (the two as one, Sync.ref), title,
+-- text, foot, state, event = { id, slug (the copy on screen), title, art } }, where state is "unseen" (the button),
+-- "seen" ("You've seen this") or nil (a character not on the circle's roster can't mark anything seen).
+-- A bulletin that can't be read costs only itself: it is recorded and left out.
 function B.tab(env)
-  local g, now, date = env.guild, env.now, env.date
+  local now, date = env.now, env.date
   local out = { pages = {}, strip = {} }
-  if type(g) ~= "table" then return out end
-  local ids, person = UI.myIds(g)
-  local unseen = 0
-  for _, r in ipairs(B.held(g, now)) do
-    local b = bodyOf(r)
-    local p = { id = r.id, title = bound(b.title, 80) or "", text = bound(b.text, 600) or "", foot = foot(g, r, b, date), pinned = b.pinned == true }
-    if #ids > 0 then
-      p.state = UI.hasSeen(g, r.id, ids, person) and "seen" or "unseen"
+  local mine, unseen, may = {}, 0, false
+  for _, it in ipairs(B.all(UI.circles(env), now)) do
+    local c = it.c
+    if not mine[c] then mine[c] = { UI.myIds(c.g) } end
+    local p = ns.collect(pageOf, date, it.r, c, mine[c][1], mine[c][2])
+    if p then
+      out.pages[#out.pages + 1] = p
+      if p.state then may = true end
       if p.state == "unseen" then unseen = unseen + 1 end
     end
-    if type(b.event) == "string" then
-      local ev = Store.current(g, "event", b.event)
-      local eb = bodyOf(ev)
-      if live(ev) and type(eb.title) == "string" then
-        p.event = { id = b.event, title = bound(eb.title, 80), art = UI.Art.slugOfPlace(eb.place) }
-      end
-    end
-    out.pages[#out.pages + 1] = p
   end
   if #out.pages > 0 then
     out.strip[1] = { n = figure(#out.pages), l = B.TEXT.upNow }
-    if #ids > 0 then out.strip[2] = { n = figure(unseen), l = B.TEXT.notSeen, dot = unseen > 0 or nil } end
+    if may then out.strip[2] = { n = figure(unseen), l = B.TEXT.notSeen, dot = unseen > 0 or nil } end
   end
   return out
 end

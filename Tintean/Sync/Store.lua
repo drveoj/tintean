@@ -38,6 +38,14 @@ function Store.newMine() return { rev = 0, records = {}, pending = {}, may = {} 
 
 function Store.slot(kind, id) return kind .. "|" .. id end
 
+-- The kinds a person says for themself. In a group these go up only from the computer they were made on
+-- (formats/game.md section 8).
+Store.HERE_ONLY = { signup = true, seen = true }
+
+-- Whether a pending edit is a sign-up or seen mark made on this computer. In a group nothing a peer sends replaces,
+-- removes or settles one.
+function Store.madeHere(p) return p ~= nil and p.own == true and Store.HERE_ONLY[p.kind] == true end
+
 local function copy(t)
   local c = {}
   for k, v in pairs(t) do c[k] = v end
@@ -108,8 +116,9 @@ end
 -- Returns a result: { status = "stored"|"duplicate"|"stale"|"conflict"|"invalid", dropped = { pending edits that lost },
 -- tell = { character, reason } when a dropped edit's cid was the one the server refused }.
 -- A server version whose id and rev I hold is never replaced by one with another cid or body (game.md section 7: keep mine, count conflict).
--- opts: src ("inbox"|"paste"|"peer").
-function Store.applyServer(guild, rec, now, counters, src)
+-- opts: src ("inbox"|"paste"|"peer"). With `keepOwn` (a group's record from a peer), a pending edit made here
+-- (Store.madeHere) stays even when this version beats it: the version is stored and shown all the same.
+function Store.applyServer(guild, rec, now, counters, src, keepOwn)
   local res = { dropped = {} }
   if type(rec) ~= "table" or type(rec.kind) ~= "string" or type(rec.id) ~= "string" or type(rec.cid) ~= "string"
       or type(rec.rev) ~= "number" or rec.rev ~= rec.rev then
@@ -132,7 +141,7 @@ function Store.applyServer(guild, rec, now, counters, src)
   if (guild.top[rec.kind] or 0) < rec.rev then guild.top[rec.kind] = rec.rev end
   res.status = "stored"
   local p = guild.pending[slot]
-  if p and not pendingBeats(p, stored) then
+  if p and not pendingBeats(p, stored) and not (keepOwn and Store.madeHere(p)) then
     guild.pending[slot] = nil
     settle(guild, p.cid, now)
     res.dropped[1] = p
@@ -305,7 +314,13 @@ function Store.capRecords(guild, counters)
   if count(recs) <= Store.CAPS.records then return end
   local victims = {}
   for slot, r in pairs(recs) do victims[slot] = r end
-  local gone = capBy(recs, Store.CAPS.records, got, counters, "cap_records")
+  -- A group's roster (a group's store has a channel) is what its channel is read by: a flood of a peer's records never
+  -- pushes it out.
+  local stamp = got
+  if guild.channel then
+    stamp = function(r) return r.kind == "roster" and math.huge or got(r) end
+  end
+  local gone = capBy(recs, Store.CAPS.records, stamp, counters, "cap_records")
   if gone then
     for _, slot in ipairs(gone) do
       local r = victims[slot]
@@ -318,17 +333,58 @@ function Store.capRecords(guild, counters)
   end
 end
 
--- At most 8 guilds: the least recently logged-in goes first; `current` (a key) is never the one to go.
-function Store.pruneGuilds(guilds, counters, current)
+-- A map's keys in order: how groups are listed, by slug.
+function Store.sortedKeys(map)
+  local keys = {}
+  for k in pairs(map) do keys[#keys + 1] = k end
+  table.sort(keys)
+  return keys
+end
+
+-- The groups that count, by slug: every held one the app's list has not dropped (`inactive`, formats/game.md section 11,
+-- Groups). Recording, the channel, events and anything else about a group reads them from here, never from db.groups.
+function Store.activeGroups(db)
+  local out = {}
+  for slug, g in pairs(db.groups or {}) do
+    if not g.inactive then out[slug] = g end
+  end
+  return out
+end
+
+-- At most 8 guilds, and 8 groups: inactive groups go first, then the least recently logged-in. `current` (a key, or a set
+-- of keys) is never the one to go. `counter` names what is counted (guilds when absent).
+function Store.pruneGuilds(guilds, counters, current, counter)
   local over = count(guilds) - Store.CAPS.guilds
   if over <= 0 then return end
+  local keep = type(current) == "table" and current or {}
   local others = {}
   for k, g in pairs(guilds) do
-    if k ~= current then others[k] = g end
+    if k ~= current and not keep[k] then others[k] = g end
   end
-  local gone = oldest(others, math.min(over, count(others)), function(g) return g.lastOn end)
+  local gone = oldest(others, math.min(over, count(others)), function(g) return (g.lastOn or 0) - (g.inactive and 1e12 or 0) end)
   for _, k in ipairs(gone) do guilds[k] = nil end
-  bump(counters, "cap_guilds", #gone)
+  bump(counters, counter or "cap_guilds", #gone)
+end
+
+-- The roster keys of the live roster records held, as a set.
+function Store.rosterKeys(circle)
+  local set = {}
+  for _, r in pairs(circle.records) do
+    if r.kind == "roster" and not r.deleted then set[r.id] = true end
+  end
+  return set
+end
+
+-- Whether `key` (a roster key, or nil) has a live roster record. A group is the logged-in character's only while its
+-- roster holds that character's key (formats/game.md section 11, Groups).
+function Store.onRoster(circle, key)
+  local r = key and circle.records[Store.slot("roster", key)]
+  return r ~= nil and not r.deleted
+end
+
+-- How many live roster records are held, and whether `key` is one of them.
+function Store.roster(circle, key)
+  return count(Store.rosterKeys(circle)), Store.onRoster(circle, key)
 end
 
 -- The highest rev held per kind (tombstones too), after records were dropped: what a digest calls `top`.
@@ -423,11 +479,12 @@ function Store.settleMine(guild, now)
   return lost
 end
 
--- Clear this guild's data: server versions, cursors, floors and settled go, and so do the source (`src`) and the inbox
--- last applied (`inbox`), so the client is a source of `none` again; pending edits stay.
+-- Clear this guild's data: server versions, cursors, floors and settled go, and so do the source (`src`), the inbox
+-- last applied (`inbox`) and the copy last pasted (`pasted`), so the client is a source of `none` again; pending edits stay.
 function Store.clear(guild)
   guild.epoch = 0
-  guild.src, guild.inbox = nil, nil
+  guild.src, guild.inbox, guild.pasted = nil, nil, nil
+  guild.chatOn = nil -- no more chat is noted until the website says again; lines held stay, as pending edits do
   guild.records, guild.settled = {}, {}
   local m = guild.mine -- what the server said goes; the person's own pending edits stay
   guild.mine = { rev = 0, records = {}, pending = m and m.pending or {}, may = {} }
