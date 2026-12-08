@@ -67,11 +67,56 @@ Store.sound = sound
 -- Whether the addon's own setting lets guild chat be sent (on unless saved off).
 function Store.enabled(db) return not (type(db.settings) == "table" and db.settings.chat == false) end
 
+---------------------------------------------------------------------------------------------- what was noted
+
+-- Each stream remembers the time and a checksum of the last NOTED lines it noted, sent and switched-off ones included,
+-- so that the game's held history never notes one of them again.
+Store.NOTED = 300
+Store.AGREE = 120 -- seconds apart two times of one line may be (CHAT_AGREE, chat/README.md section 4)
+
+local function mark(by, text) return ns.Crc32.of(by .. "\n" .. text) end
+
+local function remember(e, line)
+  if type(e.noted) ~= "table" then e.noted = {} end
+  local m = { at = line.at, crc = mark(line.by, line.text) }
+  e.noted[#e.noted + 1] = m
+  while #e.noted > Store.NOTED do table.remove(e.noted, 1) end
+end
+
+-- Which of a history read's `lines` are still to be noted for the stream `e` (nil: none yet), in their order. Each
+-- remembered line answers for one of them, the closest pairs first. None from before `e.from`, or from before the
+-- setting was last turned back on.
+function Store.unnoted(db, e, lines)
+  local from = math.max(e and e.from or 0, type(db.settings) == "table" and tonumber(db.settings.chatSince) or 0)
+  local pairs_, known, used = {}, {}, {}
+  for i, line in ipairs(lines) do
+    local crc = mark(line.by, line.text)
+    for _, m in ipairs(e and type(e.noted) == "table" and e.noted or {}) do
+      local gap = math.abs(m.at - line.at)
+      if m.crc == crc and gap <= Store.AGREE then pairs_[#pairs_ + 1] = { i = i, m = m, gap = gap } end
+    end
+  end
+  table.sort(pairs_, function(a, b)
+    if a.gap ~= b.gap then return a.gap < b.gap end
+    return a.i < b.i
+  end)
+  for _, p in ipairs(pairs_) do
+    if not known[p.i] and not used[p.m] then known[p.i], used[p.m] = true, true end
+  end
+  local out = {}
+  for i, line in ipairs(lines) do
+    if not known[i] and line.at >= from then out[#out + 1] = line end
+  end
+  return out
+end
+
 -- Notes one line, `line` = { at, by, name, text, src }, already cleaned. Returns its seq, or nil.
 function Store.note(db, gkey, ckey, line, clock, counters)
   local e = Streams.entry(db, "chat", gkey, ckey, {})
   local seq = Streams.push(e, { at = line.at, by = line.by, name = line.name, text = line.text, src = line.src }, clock)
-  if seq then Store.enforce(db, counters) end
+  if not seq then return nil end
+  remember(e, line)
+  Store.enforce(db, counters)
   return seq
 end
 
@@ -126,6 +171,12 @@ function Store.switchedOff(db)
   if type(db.out) == "table" then db.out.chat = nil end
 end
 
+-- The addon's own setting turned back on: no history from before now is taken, by any character of the account.
+function Store.switchedOn(db)
+  local now = ns.Moments.Clock.now()
+  if now then db.settings.chatSince = now end
+end
+
 -- Whether the guild keeps guild chat, as the website said (`guild.chatOn`). Off deletes what is held for it.
 function Store.setOn(db, slug, guild, on)
   guild.chatOn = on
@@ -147,7 +198,14 @@ end
 function Store.prune(db, now, counters)
   if type(db.chat) ~= "table" then db.chat = {} end
   if not Store.enabled(db) then Store.purge(db) end
-  Streams.prune(db.chat, now - Store.KEEP, counters, { damaged = "chat_damaged", sound = sound })
+  -- A stream from before lines were remembered can't tell which it has sent, so it takes no history from before now.
+  Streams.prune(db.chat, now - Store.KEEP, counters, { damaged = "chat_damaged", sound = sound, each = function(e)
+    if type(e.from) ~= "number" then e.from = nil end
+    if type(e.noted) ~= "table" then
+      e.noted = {}
+      if e.seq > 0 then e.from = now end
+    end
+  end })
   Store.enforce(db, counters)
 end
 

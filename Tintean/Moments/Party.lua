@@ -1,10 +1,10 @@
 -- The party moment and the gate for every other (formats/moments/README.md section 1 and 3; decisions.md, 2026-11-15, M23.2).
--- A moment is noted only while the switch is on, only for this character, and only for a circle with a party in effect:
--- grouped with at least one guildmate (the guild's), or with another character on a group's roster (that group's, while the
--- group is in no guild; decisions.md, 2026-11-29, "A group is a circle of its own", section 9). Each circle has its own
--- party, stream and moments. `Party.build` is pure: the caller passes the game's calls (`env`) for one circle. Names are
--- never read in combat (a roster change there marks the party dirty and it is read at PLAYER_REGEN_ENABLED); a value
--- `issecretvalue` flags is counted in `unnamed`.
+-- A moment is noted only while the switch is on and only for a circle with a party in effect. Any party or raid with
+-- someone else in it records (Q290): a circle with another of its own in the group records it (the guild, or a group in no
+-- guild; decisions.md, 2026-11-29, "A group is a circle of its own", section 9), and with nobody any circle knows, the
+-- guild does, or with no guild each such group. Each circle has its own party, stream and moments. `Party.build` is pure:
+-- the caller passes the game's calls (`env`) for one circle. The party is never read in combat (a roster change there
+-- marks it dirty and it is read at PLAYER_REGEN_ENABLED); a value `issecretvalue` flags is counted in `unnamed`.
 local _, ns = ...
 ns = ns or {}
 ns.Moments = ns.Moments or {}
@@ -70,7 +70,7 @@ function Party.build(env, me)
       others[#others + 1] = shown
     end
   end
-  if #keys < 2 then return nil, "alone" end
+  if #keys + #others + unnamed < 2 then return nil, "alone" end
   unnamed = math.min(unnamed, Party.MAX_OTHERS, Party.MAX_KEYS - #keys - #others)
   return { keys = keys, others = others, unnamed = math.max(0, unnamed), raid = env.raid() == true }
 end
@@ -223,11 +223,10 @@ local function finish(party)
   put("party_end", {}, party.seq, party)
 end
 
--- One circle's read of the group: notes a `party` (membership changed) or a `party_end` (its last other member left).
--- True when a `party` was noted.
-local function read(circle, base)
+-- Notes what one circle makes of the group (`p`, nil when it records nothing now): a `party` (membership changed) or a
+-- `party_end`. True when a `party` was noted.
+local function read(circle, p)
   local was = state.circles[circle.id]
-  local p = Party.build(envFor(circle, base), circle.me)
   if not p then
     if was then finish(was) end
     return false
@@ -257,12 +256,27 @@ function Party.update(env)
       if party.group then state.circles[id] = nil else ns.guard("Party finish", finish, party) end
     end
   end
-  local started = false
+  local built, known, hasGuild = {}, false, false
   for _, c in ipairs(circles) do
     env = env or Party.gameEnv()
-    ns.guard("Party read", function()
-      if read(c, env) then started = true end
+    hasGuild = hasGuild or not c.group
+    ns.guard("Party build", function()
+      local p = Party.build(envFor(c, env), c.me)
+      built[c.id] = { p = p }
+      known = known or (p ~= nil and #p.keys > 1)
     end)
+  end
+  local started = false
+  for _, c in ipairs(circles) do
+    local b = built[c.id]
+    if b then
+      local p = b.p
+      -- Nobody any circle knows: the guild records, or with no guild the groups.
+      if p and #p.keys < 2 and (known or (c.group and hasGuild)) then p = nil end
+      ns.guard("Party read", function()
+        if read(c, p) then started = true end
+      end)
+    end
   end
   local Events = ns.Moments.Events
   if started and Events then Events.noteDungeon() end

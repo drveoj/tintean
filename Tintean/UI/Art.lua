@@ -44,7 +44,7 @@ Art.SPRITES = {
   ring = { 0, 0, 32, 32 }, disc = { 32, 0, 32, 32 }, pin = { 64, 0, 8, 8 },
   events = { 0, 32, 16, 16 }, bulletins = { 16, 32, 16, 16 }, roster = { 32, 32, 16, 16 },
   tank = { 48, 32, 16, 16 }, healer = { 64, 32, 16, 16 }, damage = { 80, 32, 16, 16 },
-  check = { 96, 0, 32, 32 },
+  check = { 96, 0, 32, 32 }, cog = { 96, 32, 32, 32 },
 }
 
 local function rect(sheet, x, y, w, h)

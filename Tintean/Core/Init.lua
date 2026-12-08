@@ -3,7 +3,7 @@
 local _, ns = ...
 ns = ns or {}
 
-ns.version = "1.0.0"
+ns.version = "1.1.0"
 ns.tag = "Tinteán:"
 
 -- A new table with `t`'s fields (not copies of what they hold).

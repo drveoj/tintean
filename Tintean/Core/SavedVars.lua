@@ -104,7 +104,7 @@ local function isInt(x) return type(x) == "number" and x == math.floor(x) and x 
 
 local function defaultSettings()
   return { chatLine = true, toast = true, loginReminder = true, remind15 = true, sound = false,
-    minimap = { hide = false, angle = 225 }, share = true, moments = true, chat = true }
+    minimap = { hide = false, angle = 225 }, share = true, moments = true, chat = true, combatLog = false }
 end
 
 local function fresh()

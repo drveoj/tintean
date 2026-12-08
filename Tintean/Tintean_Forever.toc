@@ -2,7 +2,7 @@
 ## Title: Tintean
 ## Notes: Guild and group events and bulletins from tintean.net.
 ## Author: DrVeoj
-## Version: 1.0.0
+## Version: 1.1.0
 ## IconTexture: Interface\AddOns\Tintean\icon
 ## SavedVariables: Tintean
 ## OptionalDeps: Tintean_Inbox
@@ -48,8 +48,10 @@ Moments\Clock.lua
 Moments\Store.lua
 Moments\Party.lua
 Moments\Events.lua
+Moments\CombatLog.lua
 Chat\Store.lua
 Chat\Capture.lua
+Chat\History.lua
 Sync\Edit.lua
 Sync\Words.lua
 UI\Model.lua

@@ -301,6 +301,28 @@ local function select_(key)
   if def and def.refresh then def.refresh(Frame.tabs[key].panel) end
 end
 
+-- The quieter gold rule (2 px, .45) under a button's word while the pointer is on it. `applies()` (optional) says
+-- whether it shows (a chosen tab keeps its own rule); `onHover(on)` (optional) lets the button light more of itself.
+function Frame.hoverRule(b, name, applies, onHover)
+  local rule = fill(b, C.gold, "OVERLAY")
+  rule:SetPoint("BOTTOMLEFT", 0, 0)
+  rule:SetPoint("BOTTOMRIGHT", 0, 0)
+  rule:SetHeight(2)
+  rule:Hide()
+  ns.setScript(b, "OnEnter", "enter " .. name, function()
+    if applies and not applies() then return end
+    rule:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], .45)
+    rule:Show()
+    if onHover then onHover(true) end
+  end)
+  ns.setScript(b, "OnLeave", "leave " .. name, function()
+    if applies and not applies() then return end
+    rule:Hide()
+    if onHover then onHover(false) end
+  end)
+  return rule
+end
+
 -- Makes the button and panel for a tab that has none yet; later registrations of the same key bring a `build`.
 local function makeTab(f, def)
   local key = def.key
@@ -321,18 +343,7 @@ local function makeTab(f, def)
   t.textW = type(w) == "number" and w or 60
   t.badge = Frame.badge(b, 18)
   t.badge.frame:SetPoint("LEFT", b, "LEFT", 12 + t.iconW + t.textW + 6, 0)
-  t.rule = fill(b, C.gold, "OVERLAY")
-  t.rule:SetPoint("BOTTOMLEFT", 0, 0)
-  t.rule:SetPoint("BOTTOMRIGHT", 0, 0)
-  t.rule:SetHeight(2)
-  t.rule:Hide()
-  -- lit: a quieter gold under the word until the tab is chosen
-  ns.setScript(b, "OnEnter", "enter tab", function()
-    if Frame.current ~= key then t.rule:SetColorTexture(C.gold[1], C.gold[2], C.gold[3], .45); t.rule:Show() end
-  end)
-  ns.setScript(b, "OnLeave", "leave tab", function()
-    if Frame.current ~= key then t.rule:Hide() end
-  end)
+  t.rule = Frame.hoverRule(b, "tab", function() return Frame.current ~= key end)
   local panel = CreateFrame("Frame", nil, f)
   panel:SetPoint("TOPLEFT", f, "TOPLEFT", 1, -(TITLE_H + TABS_H + 2))
   panel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -1, FOOT_H + 2)
@@ -380,6 +391,7 @@ function Frame.syncTabs()
     t.button:SetShown(not f.sheet) -- a sheet's band takes the tab strip's place, and their red counts
     left = left + width + 2
   end
+  if f.gear then f.gear:SetShown(not f.sheet) end
   for key, t in pairs(Frame.tabs) do
     if not shown[key] then
       t.button:Hide()
@@ -396,20 +408,6 @@ function Frame.syncTabs()
   return changed
 end
 UI.onTabs = function() Frame.syncTabs() end
-
-local function onSettings(f)
-  local head = f.sheet and f.sheet.head
-  return head ~= nil and head.back == true and head.title == UI.TEXT.settings
-end
-
--- The header's Settings button stays lit while Settings is open.
-function Frame.drawSettingsButton()
-  local f = Frame.frame
-  local gear = f and f.gear
-  if not gear then return end
-  gear.look = { bg = C.headBtn, edge = onSettings(f) and C.gold or C.headEdge }
-  Frame.paint(gear)
-end
 
 -- The line at the foot: the open sheet's own (its head's `foot`), else the status line.
 function Frame.drawFoot(env)
@@ -429,7 +427,7 @@ function Frame.build()
     -- If anything other than Frame.show ever shows the window, the tab still draws (the signature skips a repeat)
     onShow = function() Frame.refreshTab() end,
     onHide = function() if Frame.onHide then Frame.onHide() end end,
-    onSheet = function() Frame.syncTabs(); Frame.drawSettingsButton(); Frame.drawFoot() end,
+    onSheet = function() Frame.syncTabs(); Frame.drawFoot() end,
   })
   Frame.frame, Frame.tabs = f, {}
 
@@ -483,15 +481,22 @@ function Frame.build()
   local x = Frame.closeButton(f, function() Frame.hide() end)
   x:SetPoint("RIGHT", f, "TOPRIGHT", -7, -20)
   f.close = x
-  local gear = Frame.headButton(f, 62, function()
-    -- Settings while it is open: the button acts as Back
-    if onSettings(f) then f.sheet.close() else Frame.show("settings") end
-  end)
-  gear:SetPoint("RIGHT", x, "LEFT", -4, 0)
-  local gl = text(gear, 12, C.body)
-  gl:SetPoint("CENTER")
+  -- Settings: the last word of the tab band, at its right end (option C). A sheet's band takes the strip's place, so
+  -- the word goes while one is open and Back is the way out.
+  local gear = button(f, 80, TABS_H, function() Frame.show("settings") end)
+  gear:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -(TITLE_H + 1))
+  local cog = gear:CreateTexture(nil, "ARTWORK")
+  Frame.sprite(cog, "cog", C.body)
+  cog:SetSize(16, 16)
+  cog:SetPoint("LEFT", 12, 0)
+  gear.icon = cog
+  local gl = text(gear, 14, C.body)
+  gl:SetPoint("LEFT", 12 + 16 + 6, 0)
   gl:SetText(UI.TEXT.settings)
-  gear.label, gear.anchor = gl, { "CENTER", 0, 0 }
+  local gw = gl:GetStringWidth()
+  gear:SetWidth((type(gw) == "number" and gw or 60) + 12 + 16 + 6 + 12) -- the band's own 12 px each side of the content
+  gear.label = gl
+  Frame.hoverRule(gear, "settings", nil, function(on) cog:SetVertexColor(color(on and C.gold or C.body)) end)
   f.gear = gear
 
   -- foot: the status line

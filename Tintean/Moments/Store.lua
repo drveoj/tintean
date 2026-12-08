@@ -144,7 +144,9 @@ function Store.note(db, gkey, ckey, m, clock, counters)
   local last, count = e.list[#e.list], 0
   local fresh = m.kind == "party" and (not last or m.at - last.at >= Store.GAP)
   if not fresh and #spans > 0 then count = spans[#spans].to - spans[#spans].from + 1 end
-  local why = (count >= Store.NIGHT_CAP and "night_full") or (count >= Store.NIGHT_SOFT and not Store.PLOT[m.kind] and "night_soft") or nil
+  -- Past the soft cap a raid's other deaths go too, so they never crowd out how the night went.
+  local plot = Store.PLOT[m.kind] and not (m.kind == "death" and (what.who or what.other))
+  local why = (count >= Store.NIGHT_CAP and "night_full") or (count >= Store.NIGHT_SOFT and not plot and "night_soft") or nil
   if why then
     e.dropped = (e.dropped or 0) + 1
     bump(counters, "moments_refused")

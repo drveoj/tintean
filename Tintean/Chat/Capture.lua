@@ -1,4 +1,5 @@
--- Live guild chat (formats/chat/README.md section 1; decisions.md, 29 Nov, M24 section 3). CHAT_MSG_GUILD and no other
+-- Live guild chat (formats/chat/README.md section 1; decisions.md, 29 Nov, M24 section 3; the game's held history is
+-- History.lua). CHAT_MSG_GUILD and no other
 -- chat event: officer chat, whispers and every other channel are never listened to. A line is noted only while the
 -- addon's setting is on and the game guild's held store says the website keeps its chat. A value the game flags secret
 -- is dropped unread. Nothing is stored during a boss fight: lines wait for its end. Every line not noted is counted by
@@ -22,7 +23,7 @@ local function skip(why)
 end
 
 -- The saved data and the key to hold lines under, or nil while nothing may be noted.
-local function target()
+function Capture.target()
   local st = ns.state
   if not (st and st.db) or st.readOnly or not Store.enabled(st.db) then return nil end
   local g = ns.Sync.guild()
@@ -41,22 +42,36 @@ function Capture.key(name)
   return ns.Ids.rosterKey(name)
 end
 
-function Capture.line(text, sender)
-  local db, gkey = target()
-  if not db then return end
+-- A line as it is kept, { by, name, text, src }, from the game's text and sender; nil when counted as not noted.
+function Capture.read(text, sender, src)
   -- Asked before anything else touches either: a secret value can't be compared, joined or indexed.
   if ns.secret(text) or ns.secret(sender) then return skip("secret") end
   if type(text) ~= "string" or type(sender) ~= "string" then return skip("unreadable") end
-  local ckey = ns.Receive.myKey()
-  if not ckey then return skip("no_name") end
   local name = Store.clean(sender, Store.NAME_MAX)
   local by = Capture.key(name)
   if not ns.Validate.is.rosterKey(by) then return skip("sender") end
   local said = Store.clean(text, Store.TEXT_MAX)
   if said == "" then return skip("empty") end
+  return { by = by, name = name, text = said, src = src }
+end
+
+-- The player's own roster key, or nil, counted.
+function Capture.me()
+  return ns.Receive.myKey() or skip("no_name")
+end
+
+function Capture.fighting() return fighting end
+
+function Capture.line(text, sender)
+  local db, gkey = Capture.target()
+  if not db then return end
+  local ckey = Capture.me()
+  if not ckey then return end
+  local line = Capture.read(text, sender, "live")
+  if not line then return end
   local at, clock = Clock.now()
   if not at then return skip("no_clock") end
-  local line = { at = at, by = by, name = name, text = said, src = "live" }
+  line.at = at
   if fighting then return Store.hold(gkey, ckey, line, clock) end
   Store.note(db, gkey, ckey, line, clock, ns.state.counters)
 end
@@ -74,6 +89,7 @@ function Capture.dispatch(event, ...)
     fighting = true
   else -- ENCOUNTER_END, or a loading screen, which no encounter outlives
     fightOver()
+    if event == "PLAYER_ENTERING_WORLD" then ns.Chat.History.entered(...) end
   end
 end
 
@@ -93,6 +109,10 @@ function Capture.checkLines(db)
     local gkey = ns.Export.circleKey(db.guilds[slug])
     local s = Streams.summary({ gkey and all[gkey] })
     out[#out + 1] = string.format("%s Guild chat: %d held, %d dropped", ns.tag, s.held, s.dropped)
+  end
+  local h = ns.Chat.History.totals
+  if h then
+    out[#out + 1] = string.format("%s guild chat history this session: %d read, %d noted.", ns.tag, h.read, h.noted)
   end
   local why = {}
   for _, k in ipairs(ns.Store.sortedKeys(Capture.skipped)) do why[#why + 1] = k .. " " .. Capture.skipped[k] end

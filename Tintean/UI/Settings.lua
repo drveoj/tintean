@@ -37,11 +37,16 @@ S.TOGGLES = {
 S.SHARE = { "share", "Pass Tinteán's records on to guildmates' and group members' addons" } -- for Joe to read
 -- Words for the copy gate (decisions.md, 2026-11-15, M23.2, section 4).
 S.MOMENTS = { "moments", "Note moments for tales" }
-S.TEXT.momentsHelp = "Writes down what your character does while you're grouped with a guildmate, " ..
-  "or with another character from one of your character's groups. " ..
+S.TEXT.momentsHelp = "Writes down what your character does while you're in a party or raid, " ..
+  "and when others in it die. " ..
   "The website keeps the details for 60 days after the night, and a tale can be drafted again until then. " ..
   "Turning this off stops it and deletes the moments your addon is holding. " ..
   "Type /reload straight after, or the desktop app can still send moments the game saved earlier."
+S.COMBATLOG = { "combatLog", "Turn on combat logging in dungeons and raids" } -- for Joe to read, with its help
+S.TEXT.combatLogHelp = "The game writes a log file on your computer, and it keeps growing. " ..
+  "Tinteán turns logging off when you leave, unless you started it yourself. " ..
+  "With Note moments for tales on, the desktop app sends tintean.net a summary of each boss fight. " ..
+  "For health in the summary, turn on Advanced Combat Logging in the game's options."
 S.CHAT = { "chat", "Send guild chat to Tinteán" }
 S.TEXT.chatHelp = "Only when your guild keeps guild chat on tintean.net. Turning this off deletes the lines your addon " ..
   "is holding. Type /reload straight after, or the desktop app can still send lines the game saved earlier."
@@ -60,6 +65,7 @@ function S.get(key)
   local s = saved()
   if key == "minimap" then return not UI.minimapHidden() end
   if ON_UNLESS_OFF[key] then return not (s and s[key] == false) end
+  if key == "combatLog" then return s ~= nil and s[key] == true end
   return UI.Arrivals.on(key)
 end
 
@@ -67,6 +73,7 @@ end
 function S.set(key, on)
   local s = saved()
   if not s then return false end
+  if key == "chat" and on == true and s.chat == false then ns.Chat.Store.switchedOn(ns.state.db) end
   if key == "minimap" then
     if type(s.minimap) ~= "table" then s.minimap = { angle = 225 } end
     s.minimap.hide = not on
@@ -76,6 +83,8 @@ function S.set(key, on)
   if key == "moments" then
     local P = ns.Moments and ns.Moments.Party
     if P then P.switched(on == true) end
+  elseif key == "combatLog" then
+    ns.Moments.CombatLog.update(true)
   elseif key == "chat" and on ~= true then
     ns.Chat.Store.switchedOff(ns.state.db)
   end

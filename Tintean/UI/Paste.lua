@@ -19,11 +19,11 @@ P.TEXT = {
   guildPage = "the guild's page", groupPage = "%s's page", -- where a string goes, named in `many` and `one`
   many = "%s changes made in game that the website doesn't have yet. Press Ctrl+C, then paste them on %s under Paste from the game.",
   one = "One change made in game that the website doesn't have yet. Press Ctrl+C, then paste it on %s under Paste from the game.", -- for Joe to read
-  groupMomentsOnly = "What your character did while grouped with members of %s. Press Ctrl+C, then paste it on %s's page under Paste from the game.", -- for Joe to read
+  groupMomentsOnly = "What your character did in a party or raid, recorded for %s. Press Ctrl+C, then paste it on %s's page under Paste from the game.", -- for Joe to read
   rosterOnly = "The guild roster as the game shows it. Press Ctrl+C, then paste it on the guild's page under Paste from the game.", -- for Joe to read
   rosterTooBig = "The guild roster is too big to paste. The desktop app sends it.", -- for Joe to read
-  momentsOnly = "What your character did while grouped with guildmates. Press Ctrl+C, then paste it on the guild's page under Paste from the game.", -- for Joe to read
-  rosterAndMoments = "The guild roster as the game shows it, and what your character did while grouped with guildmates. Press Ctrl+C, then paste them on the guild's page under Paste from the game.", -- for Joe to read
+  momentsOnly = "What your character did in a party or raid. Press Ctrl+C, then paste it on the guild's page under Paste from the game.", -- for Joe to read
+  rosterAndMoments = "The guild roster as the game shows it, and what your character did in a party or raid. Press Ctrl+C, then paste them on the guild's page under Paste from the game.", -- for Joe to read
   momentsNone ="The moments from your recent nights didn't fit. The desktop app sends them.", -- for Joe to read
   momentsOneLeft = "The moments from one night didn't fit. Copy again after pasting to send them.", -- for Joe to read
   momentsLeft = "The moments from %s nights didn't fit. Copy again after pasting to send them.", -- for Joe to read
@@ -164,6 +164,11 @@ local function shallow(t)
   return c
 end
 
+-- Whether the copy names the guild whose key is `key`.
+local function names(payload, key)
+  return type(payload.name) == "string" and ns.Inbox.key(payload.name) == key
+end
+
 -- Applies the website's snapshot to a copy of the guild or group and swaps it in only when all of it went well.
 local function apply(db, slug, payload, ctx, group)
   local Store, Inbox = ns.Store, ns.Inbox
@@ -176,7 +181,7 @@ local function apply(db, slug, payload, ctx, group)
     local key = Inbox.key(ctx.guildName)
     if not held then
       g.key = key
-    elseif type(payload.name) == "string" and Inbox.key(payload.name) == key then
+    elseif names(payload, key) then
       g.key, g.name = key, ctx.guildName
     end
   end
@@ -311,7 +316,9 @@ function P.import(text, ctx)
     if old then return false, string.format(old, Inbox.groupName(slug, ctx.db.groups[slug])) end
   elseif type(ctx.guildName) ~= "string" or ctx.guildName == "" then
     return false, T.noGuild
-  elseif ctx.slug and ctx.slug ~= slug then
+  -- With nothing held for the slug, only the copy's name says it is this guild's.
+  elseif (ctx.slug and ctx.slug ~= slug)
+      or (not ctx.db.guilds[slug] and not names(payload, Inbox.key(ctx.guildName))) then
     return false, string.format(T.wrongGuild, shown(payload.name or slug), ctx.character or "You", shown(ctx.guildName))
   end
   local before = not group and ctx.db.guilds[slug]
@@ -327,7 +334,7 @@ function P.import(text, ctx)
   -- than what is held.
   if not group and type(payload.chat) == "boolean" and payload.at and payload.at + Inbox.SLACK >= since then
     local g = ctx.db.guilds[slug]
-    if g and type(payload.name) == "string" and Inbox.key(payload.name) == g.key then
+    if g and names(payload, g.key) then
       ns.Chat.Store.setOn(ctx.db, slug, g, payload.chat)
     end
   end

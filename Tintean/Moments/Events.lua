@@ -18,10 +18,11 @@ ns.Moments.Events = Events
 Events.missing = {}   -- events the client would not register
 Events.noted = {}     -- kind -> moments noted this session
 Events.skipped = {}   -- why -> moments not noted this session (alone, off, night_soft, secret, ...)
+Events.handIns = { all = 0, line = 0, last = 0 } -- quests handed in this session: all, with a quest line, marked last
 Events.QUEUE_MAX = 60
 
 local state = { enc = nil, queue = {}, dead = false, offer = nil, inst = nil, skills = nil, factions = nil, scanned = 0, skillScanned = 0,
-  taxi = false, lastKill = nil }
+  taxi = false, lastKill = nil, down = {} }
 Events.state = state
 
 local H = {}
@@ -73,12 +74,14 @@ local function who(party, name)
   local shown = str(name)
   if not shown then return nil, nil end
   local r = Ids.rosterKey(shown)
-  local function is(k) return k == r or k:sub(1, #r + 1) == r .. " " end -- the game may give the first name only
-  for _, k in ipairs(party.keys) do
-    if is(k) then return k end
-  end
-  for _, other in ipairs(party.others) do
-    if is(Ids.rosterKey(other)) then return nil, shown end
+  -- The whole name first, then the first name only, which is all the game may give.
+  for _, is in ipairs({ function(k) return k == r end, function(k) return k:sub(1, #r + 1) == r .. " " end }) do
+    for _, k in ipairs(party.keys) do
+      if is(k) then return k end
+    end
+    for _, other in ipairs(party.others) do
+      if is(Ids.rosterKey(other)) then return nil, shown end
+    end
   end
   return nil, nil
 end
@@ -92,7 +95,10 @@ function H.PLAYER_LEVEL_UP(level)
   if level then Events.emit("level", { level = level }, level) end
 end
 
-local function questWhat(id)
+-- `handedIn` is true for a quest turned in: then the line says `last = true` when the game calls the whole line complete
+-- (C_QuestLine.IsComplete, which the wiki does not promise in any order of the line's quests). Left out when the call is missing,
+-- errors or answers anything but true.
+local function questWhat(id, handedIn)
   id = num(id)
   if not id then return nil end
   local line
@@ -100,7 +106,13 @@ local function questWhat(id)
     local info = call(C_QuestLine.GetQuestLineInfo, id)
     if type(info) == "table" then
       local lid, lname = num(info.questLineID), str(info.questLineName)
-      if lid and lname then line = { id = lid, name = lname } end
+      if lid and lname then
+        line = { id = lid, name = lname }
+        if handedIn then
+          local ok, complete = ns.call("quest line complete", C_QuestLine.IsComplete, lid)
+          if ok and complete == true then line.last = true end
+        end
+      end
     end
   end
   return { quest = id, title = type(C_QuestLog) == "table" and str(call(C_QuestLog.GetTitleForQuestID, id)) or nil, line = line }
@@ -113,13 +125,76 @@ function H.QUEST_ACCEPTED(a, b)
 end
 
 function H.QUEST_TURNED_IN(id)
-  local what = questWhat(id)
-  if what then Events.emit("quest_done", what) end
+  local what = questWhat(id, true)
+  if what then
+    Events.handIns.all = Events.handIns.all + 1
+    if what.line then
+      Events.handIns.line = Events.handIns.line + 1
+      if what.line.last then Events.handIns.last = Events.handIns.last + 1 end
+    end
+    Events.emit("quest_done", what)
+  end
 end
 
 function H.PLAYER_DEAD()
   state.dead, state.offer = true, nil
   Events.emit("death", {})
+end
+
+---------------------------------------------------------------------------------------------- others' deaths
+
+-- A yes or no the game gives about a unit, or nil when the call fails or the value is secret. No health is read.
+local function flag(fn, unit)
+  local v = call(fn, unit)
+  if type(v) == "boolean" and Clock.plain(v) then return v end
+  if not Clock.plain(v) then tally(Events.skipped, "secret") end
+  return nil
+end
+
+-- The unit token of another member of the group, or nil: party1..4, or raid1..40 in a raid (never both, never this player).
+local function member(unit)
+  if not (Clock.plain(unit) and type(unit) == "string") then return nil end
+  local raid = call(IsInRaid) == true
+  if not unit:find(raid and "^raid%d+$" or "^party%d+$") then return nil end
+  if raid and call(UnitIsUnit, unit, "player") == true then return nil end
+  return unit
+end
+
+-- true dead, false alive (a hunter feigning is alive), nil not known.
+local function isDead(unit)
+  local dead = flag(UnitIsDeadOrGhost, unit)
+  if dead ~= true then return dead end
+  local feign = flag(UnitIsFeignDeath, unit)
+  if feign == nil then return nil end
+  return not feign
+end
+
+-- Another member going from alive to dead is noted once. The first look at a unit only remembers.
+local function watch(unit)
+  if not (member(unit) and noting()) then return end
+  local dead = isDead(unit)
+  if dead == nil then return end
+  local was = state.down[unit]
+  state.down[unit] = dead
+  if was ~= false or not dead then return end
+  local name = str(call(GetUnitName, unit, true))
+  if not name then return tally(Events.skipped, "unnamed") end
+  Events.emit("death", function(c)
+    local key, other = who(c, name)
+    if key or other then return { who = key, other = other } end
+  end)
+end
+
+H.UNIT_HEALTH, H.UNIT_FLAGS = watch, watch
+
+-- Unit tokens move when the group changes, so what each was is read again, and nothing is noted from it.
+function H.GROUP_ROSTER_UPDATE()
+  state.down = {}
+  local raid = call(IsInRaid) == true
+  for i = 1, raid and 40 or 4 do
+    local unit = (raid and "raid" or "party") .. i
+    if member(unit) and call(UnitExists, unit) == true then state.down[unit] = isDead(unit) end
+  end
 end
 
 Events.REVIVE_WAIT = 0.5
@@ -276,6 +351,7 @@ end
 function H.PLAYER_ENTERING_WORLD(initial, reload)
   if state.enc then state.enc = nil; flush() end -- an encounter cannot outlive a loading screen
   instanceCheck(initial == true or reload == true)
+  H.GROUP_ROSTER_UPDATE()
   zoneCheck()
 end
 H.ZONE_CHANGED_NEW_AREA, H.ZONE_CHANGED, H.ZONE_CHANGED_INDOORS = zoneCheck, zoneCheck, zoneCheck
@@ -475,7 +551,7 @@ Events.LIST = {
   "RESURRECT_REQUEST", "PLAYER_ENTERING_WORLD", "ZONE_CHANGED_NEW_AREA", "ZONE_CHANGED", "ZONE_CHANGED_INDOORS",
   "HEARTHSTONE_BOUND", "PLAYER_CONTROL_LOST", "PLAYER_CONTROL_GAINED", "ACHIEVEMENT_EARNED", "NEW_MOUNT_ADDED",
   "NEW_PET_ADDED","CHAT_MSG_LOOT", "SKILL_LINES_CHANGED", "UPDATE_FACTION", "PVP_MATCH_COMPLETE",
-  "ENCOUNTER_START", "ENCOUNTER_END", "BOSS_KILL",
+  "ENCOUNTER_START", "ENCOUNTER_END", "BOSS_KILL", "UNIT_HEALTH", "UNIT_FLAGS", "GROUP_ROSTER_UPDATE",
 }
 
 function Events.dispatch(event, ...)
@@ -518,6 +594,8 @@ function Events.lines()
   out[#out + 1] = ns.tag .. " moments held by kind: " .. join(held) .. "."
   out[#out + 1] = ns.tag .. " moments noted this session: " .. join(Events.noted) .. "."
   out[#out + 1] = ns.tag .. " moments not noted this session: " .. join(Events.skipped) .. "."
+  local h = Events.handIns
+  out[#out + 1] = ns.tag .. " quest hand-ins this session: " .. h.all .. ", with a quest line " .. h.line .. ", marked last " .. h.last .. "."
   out[#out + 1] = ns.tag .. " events the client lacked: " .. (#Events.missing > 0 and table.concat(Events.missing, ", ") or "none") .. "."
   return out
 end

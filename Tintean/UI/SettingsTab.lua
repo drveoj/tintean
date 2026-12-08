@@ -197,6 +197,8 @@ local function makeSettings(w, body)
   w.share, w.moments = toggle(w.sharing, St.SHARE), toggle(w.sharing, St.MOMENTS)
   w.shareNote = text(w.sharing, 12, nil, WIDE - HELP_X)
   w.momentsHelp = text(w.sharing, 12, nil, WIDE - HELP_X)
+  w.combatLog = toggle(w.sharing, St.COMBATLOG)
+  w.combatLogHelp = text(w.sharing, 12, nil, WIDE - HELP_X)
   w.sendChat = toggle(w.sharing, St.CHAT)
   w.sendChatHelp = text(w.sharing, 12, nil, WIDE - HELP_X)
 
@@ -291,7 +293,8 @@ local function layoutSharing(self, w, y)
   open(self, w.sharing, y)
   local at = 4
   for _, row in ipairs({ { w.share, w.shareNote, St.TEXT.shareNote },
-    { w.moments, w.momentsHelp, St.TEXT.momentsHelp }, { w.sendChat, w.sendChatHelp, St.TEXT.chatHelp } }) do
+    { w.moments, w.momentsHelp, St.TEXT.momentsHelp }, { w.combatLog, w.combatLogHelp, St.TEXT.combatLogHelp },
+    { w.sendChat, w.sendChatHelp, St.TEXT.chatHelp } }) do
     at = placeToggle(row[1], w.sharing, at)
     at = line(row[2], w.sharing, row[3], PAD + HELP_X, at - 4) + 8
   end
