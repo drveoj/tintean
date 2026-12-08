@@ -2,5 +2,6 @@
 ## Title: Tintean Inbox
 ## Notes: Data written by the Tintean desktop app. Do not edit.
 ## Author: DrVeoj
+## IconTexture: Interface\AddOns\Tintean\icon
 
 Tintean_Inbox.lua

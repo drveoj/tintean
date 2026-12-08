@@ -2,8 +2,11 @@
 ## Title: Tintean
 ## Notes: Guild and group events and bulletins from tintean.net.
 ## Author: DrVeoj
-## Version: 1.1.0
+## Version: 1.1.1
 ## IconTexture: Interface\AddOns\Tintean\icon
+## X-Curse-Project-ID: 1861646
+## X-Wago-ID: aN0awL6j
+## X-WoWI-ID: 27372
 ## SavedVariables: Tintean
 ## OptionalDeps: Tintean_Inbox
 ## X-Tintean-Inbox: 1
@@ -55,6 +58,7 @@ Chat\History.lua
 Sync\Edit.lua
 Sync\Words.lua
 UI\Model.lua
+UI\Greet.lua
 UI\Art.lua
 UI\Events.lua
 UI\Bulletins.lua

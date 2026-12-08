@@ -104,6 +104,12 @@ UI.registerTab("roster", { label = "Roster", heading = "Roster", order = 30 })
 local function live(r) return r ~= nil and not r.deleted end
 local function bodyOf(r) return type(r) == "table" and type(r.body) == "table" and r.body or {} end
 
+-- The person a roster record belongs to; nil when the site has none (it sends a null, which here is a table).
+function UI.personOf(r)
+  local person = bodyOf(r).person
+  return type(person) == "string" and person or nil
+end
+
 -- My roster ids: the character logged in and any other on my roster with the same person.
 function UI.myIds(g)
   local ids = {}
@@ -111,8 +117,8 @@ function UI.myIds(g)
   local me = ns.Edit.me(g)
   if not me then return ids end
   ids[#ids + 1] = me.id
-  local person = bodyOf(me).person
-  if type(person) == "string" then
+  local person = UI.personOf(me)
+  if person then
     for _, r in pairs(g.records) do
       if r.kind == "roster" and not r.deleted and r.id ~= me.id and bodyOf(r).person == person then ids[#ids + 1] = r.id end
     end

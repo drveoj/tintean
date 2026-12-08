@@ -121,7 +121,21 @@ end
 local function wire(f)
   local edit, opts = f.edit, f.opts
   local function on(script, where, fn) ns.setScript(edit, script, where, fn) end
+  -- AltGr is Ctrl+Alt to Windows, so AltGr+A (á) is also the game's Ctrl+A: it selects everything and the á replaces
+  -- it. What was there is held at the key press and put back.
+  local held
+  local function altGr() return IsControlKeyDown() and IsAltKeyDown() end
+  on("OnKeyDown", "field key", function(_, key)
+    held = key == "A" and altGr() and { text = f:Value(), at = edit:GetCursorPosition() } or nil
+  end)
   on("OnTextChanged", "field change", function(_, byUser)
+    local was = held
+    held = nil
+    if was and byUser == true and was.text ~= "" and altGr() and ns.Text.letters(f:Value()) == 1 then
+      local typed = f:Value()
+      edit:SetText(was.text:sub(1, was.at) .. typed .. was.text:sub(was.at + 1))
+      edit:SetCursorPosition(was.at + #typed)
+    end
     drawHint(f)
     if opts.onChange then opts.onChange(f, byUser == true) end
   end)

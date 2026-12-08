@@ -662,12 +662,12 @@ local function pageOf(env, eventId, pick, slug)
     local answered = {}
     for _, s in ipairs(list) do
       local rr = Store.current(g, "roster", tostring(s.body.roster))
-      answered[bodyOf(rr).person or tostring(s.body.roster)] = true
+      answered[UI.personOf(rr) or tostring(s.body.roster)] = true
     end
     local missing, counted = 0, {}
     for slot, r in pairs(g.records) do
       if slot:match("^roster|") and not r.deleted then
-        local key = bodyOf(r).person or r.id
+        local key = UI.personOf(r) or r.id
         if not answered[key] and not counted[key] then counted[key], missing = true, missing + 1 end
       end
     end
