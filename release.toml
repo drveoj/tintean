@@ -1,0 +1,19 @@
+# Settings for drveoj/addon-release. Lives at the root of drveoj/tintean, added once.
+
+name = "Tintean"
+toc = "Tintean/Tintean_Forever.toc"
+markdown = "CHANGELOG.md"
+
+[github]
+repo = "drveoj/tintean"
+account = "drveoj"
+branch = "main"
+
+# Public text: change it with Joe.
+[discord]
+heading = "**Tinteán {version} - {date} is out**"
+footer = [
+    "CurseForge, Wago and WoWInterface can take a while to approve and publish a new version. If you can't wait, grab it from GitHub: <https://github.com/drveoj/tintean/releases/tag/v{version}>",
+    "",
+    "Found a bug? Type /tintean check in game, copy what it shows and post it here.",
+]

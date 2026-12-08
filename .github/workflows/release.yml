@@ -1,0 +1,19 @@
+# Lives at .github/workflows/release.yml in drveoj/tintean, added once.
+# Publishing the draft release uploads it to CurseForge, Wago and WoWInterface and posts to Discord.
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: drveoj/addon-release/.github/workflows/release.yml@main
+    with:
+      publish: true
+      packager_args: "-l"
+      announce: true
+    secrets: inherit

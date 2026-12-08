@@ -1,0 +1,16 @@
+# Lives at .pkgmeta in drveoj/tintean, added once.
+package-as: Tintean
+
+move-folders:
+  Tintean/Tintean: Tintean
+  Tintean/Tintean_Inbox: Tintean_Inbox
+
+manual-changelog:
+  filename: CHANGELOG.md
+  markup-type: markdown
+
+ignore:
+  - release.toml
+  - README.md
+  - LICENSE
+  - CHANGELOG.md
