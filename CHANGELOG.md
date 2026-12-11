@@ -1,5 +1,9 @@
 # Tinteán
 
+## 1.1.3 - 2026-12-11
+
+- New: when a sign-up is refused, the event page now says why (cancelled, over, not on the roster, no longer there, or to be done on tintean.net).
+
 ## 1.1.2 - 2026-12-11
 
 - Fixed: signing up for an event you had just made in the game was refused until it reached tintean.net.

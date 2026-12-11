@@ -424,6 +424,23 @@ E.TEXT = {
   roles = { tank = "Tank", healer = "Healer", dps = "Damage" },
 }
 
+-- The line under the pills when an edit comes back "refused: <reason>", one per reason a person can act on (T-refusals,
+-- approved by Joe 9 to 11 Dec). Any other reason keeps E.TEXT.refused. Not the `unlisted` pair: that is the page with no pills.
+E.TEXT.why = {
+  group_event = "Sign up for this one on tintean.net.",
+  not_held = "This event isn't here any more.",
+  not_on_roster = "This character isn't on the roster yet.",
+  cancelled = "This event was cancelled, so it takes no sign-ups.",
+  ended = E.TEXT.over,
+  note = E.TEXT.noteLong,
+}
+
+-- The words for the status `res` an edit returned that was not taken.
+function E.refusedText(res)
+  local reason = type(res) == "string" and res:match("^refused: (.+)$")
+  return reason and E.TEXT.why[reason] or E.TEXT.refused
+end
+
 -- `group`: made in a group's own circle.
 function E.madeText(status, group)
   if status == "sent" then return group and E.TEXT.madeOwn or E.TEXT.madeSent end

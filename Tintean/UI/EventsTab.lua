@@ -92,7 +92,7 @@ local function after(p, res, noted)
     elseif res == "sent" then S.sent[key] = E.TEXT.sent
     elseif p.groupEvent then S.sent[key] = E.TEXT.sentGroup end
   else
-    S.said[key] = res == "refused: note" and E.TEXT.noteLong or E.TEXT.refused
+    S.said[key] = E.refusedText(res)
   end
   Frame.refresh(true)
   render()

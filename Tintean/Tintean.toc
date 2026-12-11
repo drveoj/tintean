@@ -2,7 +2,7 @@
 ## Title: Tintean
 ## Notes: Guild and group events and bulletins from tintean.net.
 ## Author: DrVeoj
-## Version: 1.1.2
+## Version: 1.1.3
 ## IconTexture: Interface\AddOns\Tintean\icon
 ## X-Curse-Project-ID: 1861646
 ## X-Wago-ID: aN0awL6j
