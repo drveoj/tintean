@@ -1,5 +1,9 @@
 # Tinteán
 
+## 1.1.2 - 2026-12-11
+
+- Fixed: signing up for an event you had just made in the game was refused until it reached tintean.net.
+
 ## 1.1.1 - 2026-12-08
 
 - Fixed: posting a bulletin could give a Lua error.

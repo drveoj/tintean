@@ -100,7 +100,8 @@ function Checks.rules(guild, c, ctx)
     end
   elseif kind == "signup" then
     local event = Validate.splitSignupId(c.id)
-    local ev = guild.records["event|" .. event]
+    -- An event held only as a pending create (a planner's own, not yet taken by the server) counts as held, as a bulletin does.
+    local ev = guild.records["event|" .. event] or (guild.pending and guild.pending["event|" .. event])
     if ev == nil then
       if anyLive(guild, "event") then return "invalid" end
       return nil, true
